@@ -25,16 +25,20 @@ const DefaultReportMaxBytes int64 = 2 << 30
 // Client log reports, so operators need not ask users for logs. A client
 // posts a crash or on-demand log tail; it is stored as one JSON file under
 // ReportDir, which an operator reads on the host. Public endpoint, so: size
-// cap, per-IP rate limit, file/byte caps and retention.
+// cap, per-IP rate limit, concurrency cap, file/byte caps and retention.
 const (
 	maxReport      = 512 << 10
 	maxReportZip   = 12 << 20 // a report with a log zip (base64 in the JSON)
 	maxReportField = 256
 	maxReportNote  = 8 << 10
-	maxReportFiles = 2000
-	maxReportZips  = 200            // past that, reports are kept without their zip
+	maxReportFiles = 2000 // past that, or maxReportZips zips, the oldest reports go
+	maxReportZips  = 200
 	reportKeep     = 72 * time.Hour // pruned hourly: gone within 73 h
 	reportLogTrunc = 64
+	// Reports read at once: each can hold about twice maxReportZip in
+	// memory while decoding. More are refused at once, not queued.
+	maxReportsAtOnce = 4
+	reportRetryAfter = "10" // seconds
 )
 
 var reportName = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
@@ -75,9 +79,17 @@ func truncLog(s string, max int) string {
 }
 
 func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
-	ip := s.clientIP(r)
+	ip := s.clientKey(r)
 	if s.reportIP.Blocked(ip) {
 		http.Error(w, "too many reports", http.StatusTooManyRequests)
+		return
+	}
+	select {
+	case s.reportSem <- struct{}{}:
+		defer func() { <-s.reportSem }()
+	default:
+		w.Header().Set("Retry-After", reportRetryAfter)
+		http.Error(w, "busy", http.StatusServiceUnavailable)
 		return
 	}
 	s.reportIP.Add(ip)
@@ -99,21 +111,13 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		reportName.ReplaceAllString(rep.Platform, "_"), rep.Build, reportName.ReplaceAllString(rep.Kind, "_"), hex.EncodeToString(rnd[:]))
 
 	s.reportMu.Lock()
-	if z, _ := filepath.Glob(filepath.Join(s.cfg.ReportDir, "*.zip")); len(z) >= maxReportZips {
-		rep.Zip = nil
-	}
 	zipData := rep.Zip
 	rep.Zip = nil
 	if len(zipData) > 0 {
 		rep.ZipFile = strings.TrimSuffix(name, ".json") + ".zip"
 	}
 	b, _ := marshalReport(rep)
-	if !s.makeReportSpaceLocked(int64(len(b) + len(zipData))) {
-		s.reportMu.Unlock()
-		http.Error(w, "report store full", http.StatusServiceUnavailable)
-		return
-	}
-	if n, _ := filepath.Glob(filepath.Join(s.cfg.ReportDir, "*.json")); len(n) >= maxReportFiles {
+	if !s.makeReportSpaceLocked(int64(len(b)+len(zipData)), len(zipData) > 0) {
 		s.reportMu.Unlock()
 		http.Error(w, "report store full", http.StatusServiceUnavailable)
 		return
@@ -147,31 +151,35 @@ type reportFile struct {
 	mod  time.Time
 }
 
-// makeReportSpaceLocked deletes the oldest files in ReportDir until need bytes
-// fit inside Config.ReportMaxBytes. Caller holds reportMu.
-func (s *Server) makeReportSpaceLocked(need int64) bool {
+// makeReportSpaceLocked deletes the oldest reports in ReportDir until one
+// more (need bytes, with a zip or not) fits inside Config.ReportMaxBytes,
+// maxReportFiles and maxReportZips. Caller holds reportMu.
+func (s *Server) makeReportSpaceLocked(need int64, withZip bool) bool {
 	budget := s.cfg.ReportMaxBytes
-	if budget <= 0 {
-		return true
-	}
-	if need > budget {
+	if budget > 0 && need > budget {
 		return false
 	}
 	m, _ := filepath.Glob(filepath.Join(s.cfg.ReportDir, "*.json"))
 	z, _ := filepath.Glob(filepath.Join(s.cfg.ReportDir, "*.zip"))
 	paths := append(m, z...)
 	var total int64
+	n := map[string]int{} // files per extension
 	files := make([]reportFile, 0, len(paths))
 	byPath := make(map[string]int64, len(paths))
 	for _, p := range paths {
 		if st, err := os.Stat(p); err == nil {
 			sz := st.Size()
 			total += sz
+			n[filepath.Ext(p)]++
 			files = append(files, reportFile{path: p, size: sz, mod: st.ModTime()})
 			byPath[p] = sz
 		}
 	}
-	if total+need <= budget {
+	overBytes := func() bool { return budget > 0 && total+need > budget }
+	overCount := func() bool { return n[".json"] >= maxReportFiles }
+	overZips := func() bool { return withZip && n[".zip"] >= maxReportZips }
+	fits := func() bool { return !overBytes() && !overCount() && !overZips() }
+	if fits() {
 		return true
 	}
 	stem := func(p string) string {
@@ -195,20 +203,24 @@ func (s *Server) makeReportSpaceLocked(need int64) bool {
 		if err := os.Remove(p); err == nil || os.IsNotExist(err) {
 			delete(byPath, p)
 			total -= sz
+			n[filepath.Ext(p)]--
 		} else {
 			s.cfg.Log.Error("report budget delete", "file", filepath.Base(p), "err", err)
 		}
 	}
 	for _, f := range files {
-		if total+need <= budget {
+		if fits() {
 			break
 		}
-		drop(f.path)
-		if strings.HasSuffix(f.path, ".json") {
-			drop(strings.TrimSuffix(f.path, ".json") + ".zip")
+		if !overBytes() && !overCount() && filepath.Ext(f.path) != ".zip" {
+			continue // only zips are over: keep the reports without one
 		}
+		// A report goes whole, its zip and its JSON.
+		base := strings.TrimSuffix(f.path, filepath.Ext(f.path))
+		drop(base + ".zip")
+		drop(base + ".json")
 	}
-	return total+need <= budget
+	return fits()
 }
 
 // pruneReports deletes reports past reportKeep.

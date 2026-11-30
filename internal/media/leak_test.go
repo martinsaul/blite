@@ -54,7 +54,7 @@ func TestLeakLoop(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		push, stop = pl.Push, pl.Stop
+		push, stop = func(b []byte) { pl.Push(b) }, pl.Stop
 	default:
 		desc := map[string]string{
 			"fakesink": in + "decodebin ! identity name=decoded ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! video/x-raw,format=I420 ! fakesink sync=false",

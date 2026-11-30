@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -34,8 +35,14 @@ const (
 	maxMessage      = 64 << 10
 	sendBuffer      = 64
 	pingInterval    = 30 * time.Second // some proxies drop idle WebSockets after ~100 s
+	idleTimeout     = 75 * time.Second // app-level liveness for clients sending proto.THeartbeat
 	writeTimeout    = 10 * time.Second
 	firstMsgTimeout = 10 * time.Second
+	// A member may send another this many bytes a second (relayBurst at
+	// once) through the server; past that its messages are dropped.
+	relayRate    = 256 << 10
+	relayBurst   = 1 << 20
+	relaySenders = 64 // per-sender budgets a connection keeps before pruning idle ones
 )
 
 // Config controls a Server.
@@ -43,6 +50,10 @@ type Config struct {
 	// SiteAliases are other host names of this server whose web pages
 	// redirect to the canonical site (lower case).
 	SiteAliases []string
+	// PublicHosts are extra host names (lower case, optional :port) accepted
+	// when verifying Create/Join identity proofs in addition to the request's
+	// Host header, for setups where a reverse proxy rewrites Host.
+	PublicHosts []string
 	ResumeGrace time.Duration
 	// TrustProxy makes the server take the client IP from CF-Connecting-IP /
 	// X-Forwarded-For. Only enable it behind a reverse proxy that sets them.
@@ -132,6 +143,8 @@ type Server struct {
 	reportIP        *ratelimit.Window
 	lookIP          *ratelimit.Window
 	pwIP            *ratelimit.Window
+	proofs          *proofCache
+	now             func() time.Time
 	mux             *http.ServeMux
 	releases        *releases    // the download page (nil = off)
 	android         *androidInfo // the Android APK on the download page (nil = off)
@@ -139,12 +152,14 @@ type Server struct {
 	discord         *discordFollow // nil = no Discord bot
 	started         time.Time
 	firstMsgTimeout time.Duration
+	idleTimeout     time.Duration
 	sweepEvery      time.Duration
 	connMu          sync.Mutex
 	conns           int
 	connsIP         map[string]int
 	reportMu        sync.Mutex
-	saveMu          sync.Mutex // one SaveState at a time; guards blueGreen's mode changes
+	reportSem       chan struct{} // reports being read and stored at once
+	saveMu          sync.Mutex    // one SaveState at a time; guards blueGreen's mode changes
 	standbyState
 	blueGreen
 }
@@ -186,11 +201,15 @@ func New(cfg Config) *Server {
 		reportIP:        ratelimit.New(20, time.Hour),
 		lookIP:          ratelimit.New(120, time.Minute),
 		pwIP:            ratelimit.New(30, time.Minute),
+		proofs:          newProofCache(idProofCacheMax),
+		now:             time.Now,
 		mux:             http.NewServeMux(),
 		started:         time.Now(),
 		firstMsgTimeout: firstMsgTimeout,
+		idleTimeout:     idleTimeout,
 		sweepEvery:      5 * time.Second,
 		connsIP:         map[string]int{},
+		reportSem:       make(chan struct{}, maxReportsAtOnce),
 	}
 	s.rooms.MaxPeers = cfg.MaxPeers
 	s.rooms.MaxRooms = cfg.MaxRooms
@@ -328,6 +347,7 @@ func (s *Server) Run(ctx context.Context) {
 			s.reportIP.Sweep()
 			s.lookIP.Sweep()
 			s.pwIP.Sweep()
+			s.proofs.Sweep(s.nowTime().Unix())
 			if s.discord != nil {
 				s.discord.sweepPending()
 			}
@@ -375,6 +395,24 @@ func (s *Server) clientIP(r *http.Request) string {
 	return host
 }
 
+// clientKey is the client's key for per-IP limits: its IPv4 address, or the
+// /64 of its IPv6 address, as one host usually gets a whole /64.
+func (s *Server) clientKey(r *http.Request) string {
+	return ipKey(s.clientIP(r))
+}
+
+func ipKey(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	a = a.Unmap()
+	if a.Is4() {
+		return a.String()
+	}
+	return netip.PrefixFrom(a.WithZone(""), 64).Masked().String()
+}
+
 // trustedProxy reports whether ip is in Config.TrustedProxies.
 func (s *Server) trustedProxy(ip string) bool {
 	a, err := netip.ParseAddr(ip)
@@ -396,6 +434,9 @@ type conn struct {
 	out    chan []byte
 	closed chan struct{}
 	once   sync.Once
+
+	relayMu sync.Mutex
+	relayIn map[string]*rate.Limiter // byte budget per sending member
 }
 
 func (c *conn) Send(msg any) bool {
@@ -413,6 +454,47 @@ func (c *conn) Send(msg any) bool {
 		c.close(websocket.StatusPolicyViolation, "slow consumer")
 		return false
 	}
+}
+
+// SendFrom queues a message another member sent (a relayed signal). Unlike
+// Send it never closes this connection: it drops the message and reports
+// false when the queue is over half full or the sender has used up its byte
+// budget toward this connection, so one member can't get another dropped.
+func (c *conn) SendFrom(from string, msg any) bool {
+	b, err := json.Marshal(msg)
+	if err != nil {
+		return false
+	}
+	if len(c.out) > cap(c.out)/2 || !c.relayAllow(from, len(b)) {
+		return false
+	}
+	select {
+	case c.out <- b:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *conn) relayAllow(from string, n int) bool {
+	c.relayMu.Lock()
+	defer c.relayMu.Unlock()
+	if c.relayIn == nil {
+		c.relayIn = map[string]*rate.Limiter{}
+	}
+	lim := c.relayIn[from]
+	if lim == nil {
+		if len(c.relayIn) >= relaySenders {
+			for k, l := range c.relayIn {
+				if l.Tokens() >= relayBurst {
+					delete(c.relayIn, k) // idle: a new one starts just as full
+				}
+			}
+		}
+		lim = rate.NewLimiter(relayRate, relayBurst)
+		c.relayIn[from] = lim
+	}
+	return lim.AllowN(time.Now(), n)
 }
 
 // CloseSoon closes the connection after a moment, so messages already
@@ -518,7 +600,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		s.refuseStandby(w)
 		return
 	}
-	ip := s.clientIP(r)
+	ip := s.clientKey(r)
 	if status := s.acquireConn(ip); status != 0 {
 		http.Error(w, "too many connections", status)
 		return
@@ -556,6 +638,23 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		c.close(websocket.StatusNormalClosure, "")
 	}()
 
+	var (
+		hasHB      bool
+		lastMsg    atomic.Int64
+		idleClosed atomic.Bool
+		idleMu     sync.Mutex
+		idleTimer  *time.Timer
+		idleDone   bool
+	)
+	defer func() {
+		idleMu.Lock()
+		idleDone = true
+		if idleTimer != nil {
+			idleTimer.Stop()
+		}
+		idleMu.Unlock()
+	}()
+
 	for {
 		rctx := ctx
 		if seat.PeerID == "" {
@@ -563,7 +662,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		_, data, err := ws.Read(rctx)
 		if err != nil {
-			if seat.PeerID != "" && !left && !updating && ctx.Err() == nil {
+			if seat.PeerID != "" && !left && !updating && ctx.Err() == nil && !idleClosed.Load() {
 				s.cfg.Log.Info("dropped", "status", websocket.CloseStatus(err), "err", err)
 			}
 			return
@@ -587,14 +686,47 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				c.close(websocket.StatusTryAgainLater, "draining: try again")
 				return
 			}
-			seat = s.enter(seatCtx, env.T, data, ip, c)
+			seat = s.enter(seatCtx, env.T, data, ip, r.Host, c)
 			s.enterMu.RUnlock()
 			if seat.PeerID != "" {
 				seatCancel()
+				lastMsg.Store(time.Now().UnixNano())
 			}
 			continue
 		}
+		lastMsg.Store(time.Now().UnixNano())
+		if env.T == proto.THeartbeat {
+			hasHB = true
+		}
+		if hasHB && s.idleTimeout > 0 {
+			idleMu.Lock()
+			if !idleDone {
+				if idleTimer == nil {
+					idleTimer = time.AfterFunc(s.idleTimeout, func() {
+						idleMu.Lock()
+						if idleDone {
+							idleMu.Unlock()
+							return
+						}
+						if rem := s.idleTimeout - time.Since(time.Unix(0, lastMsg.Load())); rem > 0 {
+							idleTimer.Reset(rem)
+							idleMu.Unlock()
+							return
+						}
+						idleMu.Unlock()
+						idleClosed.Store(true)
+						s.cfg.Log.Info("dropped", "reason", "idle")
+						c.close(websocket.StatusGoingAway, "idle")
+					})
+				} else {
+					idleTimer.Reset(s.idleTimeout)
+				}
+			}
+			idleMu.Unlock()
+		}
 		switch env.T {
+		case proto.THeartbeat:
+			// Liveness already recorded above.
 		case proto.TSignal:
 			var m proto.Signal
 			if json.Unmarshal(data, &m) != nil || m.To == "" || len(m.Data) == 0 {
@@ -602,8 +734,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			fwd := proto.Signal{T: proto.TSignal, From: seat.PeerID, Data: m.Data}
-			if !s.rooms.Relay(seat.Room, seat.PeerID, m.To, fwd) {
-				c.Send(proto.Error{T: proto.TError, Code: proto.ErrNoPeer})
+			if err := s.rooms.Relay(seat.Room, seat.PeerID, m.To, fwd); err != nil {
+				c.Send(proto.Error{T: proto.TError, Code: err.Error()})
 			}
 		case proto.TRelayVolunteer:
 			var m proto.RelayVolunteer
@@ -688,15 +820,19 @@ func osOf(c *proto.ClientMeta) string {
 
 // enter handles the first message on a connection: create, join or resume.
 // It returns the seat, or a zero Seat after sending an error.
-func (s *Server) enter(ctx context.Context, t string, data []byte, ip string, c *conn) room.Seat {
+func (s *Server) enter(ctx context.Context, t string, data []byte, ip, reqHost string, c *conn) room.Seat {
 	fail := func(code string) room.Seat {
 		c.Send(proto.Error{T: proto.TError, Code: code})
 		return room.Seat{}
 	}
 	var (
-		seat room.Seat
-		err  error
-		cm   *proto.ClientMeta
+		seat          room.Seat
+		err           error
+		cm            *proto.ClientMeta
+		proven        bool
+		proofK        proofKey
+		proofRecorded bool
+		proofErr      error
 	)
 	switch t {
 	case proto.TCreate:
@@ -720,7 +856,8 @@ func (s *Server) enter(ctx context.Context, t string, data []byte, ip string, c 
 			if m.Password != "" {
 				s.pwIP.Add(ip)
 			}
-			seat, err = s.rooms.Create(ctx, m.Password, m.Name, m.IDKey, cm.Label(), build(cm), m.E2EE, c)
+			proven, proofK, proofRecorded, proofErr = s.verifyIDProof(reqHost, proto.TCreate, "", m.IDKey, m.IDProof, m.IDTime)
+			seat, err = s.rooms.Create(ctx, m.Password, m.Name, m.IDKey, proven, cm.Label(), build(cm), m.E2EE, c)
 			if err == nil && m.Channel != "" {
 				if terr := s.rooms.TieChannel(seat.Room, m.Channel); terr != nil {
 					s.cfg.Log.Warn("tie channel", "room", seat.Room, "err", terr)
@@ -732,10 +869,15 @@ func (s *Server) enter(ctx context.Context, t string, data []byte, ip string, c 
 			s.failIP.Add(ip)
 			return fail(proto.ErrBadRequest)
 		}
+		code := room.NormalizeCode(m.Room)
+		if code == "" {
+			return fail(proto.ErrBadRequest)
+		}
 		if m.Password != "" {
 			s.pwIP.Add(ip)
 		}
-		seat, err = s.rooms.CreateFixed(ctx, room.NormalizeCode(m.Room), m.Password, m.Name, m.IDKey, cm.Label(), build(cm), m.E2EE, m.Owners, c)
+		proven, proofK, proofRecorded, proofErr = s.verifyIDProof(reqHost, proto.TCreate, code, m.IDKey, m.IDProof, m.IDTime)
+		seat, err = s.rooms.CreateFixed(ctx, code, m.Password, m.Name, m.IDKey, proven, cm.Label(), build(cm), m.E2EE, m.Owners, c)
 	case proto.TJoin:
 		var m proto.Join
 		if json.Unmarshal(data, &m) != nil {
@@ -752,7 +894,8 @@ func (s *Server) enter(ctx context.Context, t string, data []byte, ip string, c 
 			return fail(proto.ErrRateLimited)
 		}
 		s.pwIP.Add(ip)
-		seat, err = s.rooms.Join(ctx, code, m.Password, m.Name, m.IDKey, cm.Label(), build(cm), c)
+		proven, proofK, proofRecorded, proofErr = s.verifyIDProof(reqHost, proto.TJoin, code, m.IDKey, m.IDProof, m.IDTime)
+		seat, err = s.rooms.JoinReplacing(ctx, code, m.Password, m.Name, m.IDKey, proven, cm.Label(), build(cm), m.Replaces, c)
 		if errors.Is(err, room.ErrBadPassword) || errors.Is(err, room.ErrNoRoom) {
 			s.failIP.Add(ip)
 			s.failRoom.Add(code)
@@ -798,7 +941,13 @@ func (s *Server) enter(ctx context.Context, t string, data []byte, ip string, c 
 		return fail(proto.ErrBadRequest)
 	}
 	if err != nil {
+		if proofRecorded {
+			s.proofs.Delete(proofK)
+		}
 		return fail(err.Error())
+	}
+	if proofErr != nil {
+		s.cfg.Log.Info("idproof", "op", t, "err", proofErr)
 	}
 	c.Send(proto.Welcome{
 		T: proto.TWelcome, V: proto.Version,
@@ -807,9 +956,10 @@ func (s *Server) enter(ctx context.Context, t string, data []byte, ip string, c 
 		Peers:       seat.Others,
 		RelayQueue:  seat.RelayQueue,
 		RelayPaused: seat.RelayPaused, RelayWaiting: seat.RelayWaiting,
-		Owner: seat.Owner,
-		Plan:  seat.Plan,
-		E2EE:  seat.E2EE,
+		Owner:     seat.Owner,
+		Plan:      seat.Plan,
+		E2EE:      seat.E2EE,
+		Heartbeat: true,
 		// Resume carries no ClientMeta; the nudge was given on create/join.
 		UpdateRecommended: t != proto.TResume && build(cm) < s.cfg.MinRecommendedBuild,
 	})

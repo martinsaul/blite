@@ -79,7 +79,10 @@ type Config struct {
 	// Metrics gets a reading every second while we share or watch; nil:
 	// none.
 	Metrics *metrics.Recorder
-	Log     *slog.Logger
+	// Replaces, if set on Join, asks the server to remove our previous seat
+	// in the same room (proved by its resume token) before seating us.
+	Replaces *proto.ReplaceSeat
+	Log      *slog.Logger
 }
 
 // Member is a remote peer as the UI sees it.
@@ -316,16 +319,18 @@ type Session struct {
 	shareNoticePeer string
 
 	relayRefused bool
-	reconnAt     time.Time         // our signaling resume started; zero = connected
-	endReason    string            // why the session ended, for the user ("" = we left)
-	slotLost     bool              // ended because the server no longer had our slot (SlotLost)
-	res          media.Resolution  // what we share at ("" = 720p)
-	mode         media.ContentMode // what the share is tuned for ("" = desktop)
-	shareOpts    ShareOptions      // outgoing FPS, slow-viewer policy, floor, upload limit
-	cpuFPS       int               // HIGH frame rate the encoder keeps up with (0: full)
-	bwFPS        int               // HIGH frame rate congested viewers take (0: full)
-	rends        []int             // rendition heights viewers were granted
-	resNote      string            // why we share below the chosen size
+	reconnAt     time.Time          // our signaling resume started; zero = connected
+	endReason    string             // why the session ended, for the user ("" = we left)
+	slotLost     bool               // ended because the server no longer had our slot (SlotLost)
+	resumeLost   bool               // ended because signaling dropped and resume failed for a non-server reason
+	lostSeat     *proto.ReplaceSeat // seat to replace on the next join after any resume failure
+	res          media.Resolution   // what we share at ("" = 720p)
+	mode         media.ContentMode  // what the share is tuned for ("" = desktop)
+	shareOpts    ShareOptions       // outgoing FPS, slow-viewer policy, floor, upload limit
+	cpuFPS       int                // HIGH frame rate the encoder keeps up with (0: full)
+	bwFPS        int                // HIGH frame rate congested viewers take (0: full)
+	rends        []int              // rendition heights viewers were granted
+	resNote      string             // why we share below the chosen size
 	// resWant is the size chosen before a slow encoder stepped us down
 	// ("" = not stepped down); we try it again after resRetryWait, which
 	// doubles on each failed try.
@@ -458,7 +463,7 @@ func Create(ctx context.Context, cfg Config, password string) (*Session, error) 
 	if cfg.E2EE && !e2ee {
 		s.cfg.Log.Info("dev build: creating an unencrypted room", "build", buildOf(cfg.Client))
 	}
-	sig, err := sigclient.Create(ctx, cfg.Server, proto.Create{Password: password, Name: cfg.Name, IDKey: s.idKey(), Client: cfg.Client, Room: cfg.HostRoom, HostKey: cfg.HostKey, Owners: cfg.HostOwners, E2EE: e2ee, Channel: cfg.Channel}, sigclient.Options{OnState: s.sigState, OnDrop: s.sigDrop})
+	sig, err := sigclient.Create(ctx, cfg.Server, proto.Create{Password: password, Name: cfg.Name, IDKey: s.idKey(), Client: cfg.Client, Room: cfg.HostRoom, HostKey: cfg.HostKey, Owners: cfg.HostOwners, E2EE: e2ee, Channel: cfg.Channel}, sigclient.Options{Identity: s.cfg.Identity, OnState: s.sigState, OnDrop: s.sigDrop})
 	if err != nil {
 		return nil, err
 	}
@@ -477,7 +482,7 @@ func Create(ctx context.Context, cfg Config, password string) (*Session, error) 
 // Join enters an existing room.
 func Join(ctx context.Context, cfg Config, code, password string) (*Session, error) {
 	s := newSession(cfg, password)
-	sig, err := sigclient.Join(ctx, cfg.Server, proto.Join{Room: code, Password: password, Name: cfg.Name, IDKey: s.idKey(), Client: cfg.Client}, sigclient.Options{OnState: s.sigState, OnDrop: s.sigDrop})
+	sig, err := sigclient.Join(ctx, cfg.Server, proto.Join{Room: code, Password: password, Name: cfg.Name, IDKey: s.idKey(), Client: cfg.Client, Replaces: cfg.Replaces}, sigclient.Options{Identity: s.cfg.Identity, OnState: s.sigState, OnDrop: s.sigDrop})
 	if err != nil {
 		return nil, err
 	}
@@ -565,6 +570,9 @@ func (s *Session) start(sig *sigclient.Client) (*Session, error) {
 	s.sig = sig
 	s.mu.Unlock()
 	for _, p := range sig.Welcome.Peers {
+		if p.PeerID == sig.Welcome.PeerID {
+			continue // never ourselves
+		}
 		s.members[p.PeerID] = &Member{ID: p.PeerID, Name: p.Name, State: "connecting", Quality: "auto", asked: -1, Volume: 1, KeyChanged: s.keyChanged(p.Name, p.IDKey)}
 	}
 	mesh, err := rtc.New(sig, rtc.Options{
@@ -592,26 +600,10 @@ func (s *Session) start(sig *sigclient.Client) (*Session, error) {
 			s.mu.Unlock()
 			s.changed()
 		},
-		OnKeyChanged: func(id, name string) {
-			s.mu.Lock()
-			m := s.members[id]
-			if m == nil {
-				m = &Member{ID: id, Name: name, Quality: "auto", asked: -1, Volume: 1}
-				s.members[id] = m
-			}
-			m.Name = name
-			m.State = "connecting"
-			m.KeyChanged = true
-			s.stopRemoteMediaLocked(id)
-			s.mu.Unlock()
-			s.changed()
-		},
+		OnKeyChanged: s.keyChangedEvent,
 		OnKicked: func(by string, ban bool) {
 			s.mu.Lock()
-			s.endReason = by + " removed you from the room."
-			if ban {
-				s.endReason = by + " removed you from the room and banned you from rejoining."
-			}
+			s.endReason = kickedReason(by, ban)
 			s.mu.Unlock()
 		},
 		OnRelayRefused: func() {
@@ -668,11 +660,20 @@ func (s *Session) start(sig *sigclient.Client) (*Session, error) {
 	s.syncMeshShareConfig()
 	go func() {
 		<-mesh.Done()
-		if sigclient.SlotLost(mesh.SignalingErr()) {
+		sigErr := mesh.SignalingErr()
+		if sigclient.ResumeFailed(sigErr) {
 			s.mu.Lock()
-			s.slotLost = true
-			if s.endReason == "" {
-				s.endReason = "The server lost your place in the room (it restarted). Join again with the link."
+			s.lostSeat = &proto.ReplaceSeat{
+				PeerID: s.sig.Welcome.PeerID,
+				Token:  s.sig.Welcome.Resume,
+			}
+			if sigclient.SlotLost(sigErr) {
+				s.slotLost = true
+				if s.endReason == "" {
+					s.endReason = "The server lost your place in the room (it restarted). Join again with the link."
+				}
+			} else if !sigclient.IsAnyServerError(sigErr) {
+				s.resumeLost = true
 			}
 			s.mu.Unlock()
 		}
@@ -808,7 +809,7 @@ func (s *Session) newTranscoder(heights []int, out func(layer int, au []byte, d 
 func (s *Session) gotSending(origin string, height, top int, congested bool) {
 	s.mu.Lock()
 	m := s.members[origin]
-	if m == nil && s.mesh != nil {
+	if m == nil && s.mesh != nil && s.mesh.HasMember(origin) {
 		if name := s.mesh.Name(origin); name != "" {
 			m = &Member{ID: origin, Name: name, State: "connecting", Quality: "auto", asked: -1, Volume: 1, KeyChanged: s.keyChanged(name, s.mesh.IDKey(origin))}
 			s.members[origin] = m
@@ -1047,6 +1048,10 @@ func (s *Session) changed() {
 
 func (s *Session) peerEvent(id, name, state string) {
 	s.mu.Lock()
+	if state != "gone" && s.mesh != nil && !s.mesh.HasMember(id) {
+		s.mu.Unlock()
+		return
+	}
 	reapply := false
 	switch state {
 	case "connected":
@@ -1103,26 +1108,26 @@ func (s *Session) keyChanged(name, key string) bool {
 	return s.cfg.Known.Check(name, key)
 }
 
-func (s *Session) pushVideo(peer string, au []byte) {
+func (s *Session) pushVideo(peer string, au []byte) bool {
 	if s.cfg.View == "none" || s.cfg.NoPlayback {
-		return
+		return true
 	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return
+		return true
 	}
 	st := s.feeds.State(peer)
 	if st == feeds.NotWatched {
 		s.mu.Unlock()
-		return
+		return true
 	}
 	pl := s.players[peer]
 	var regrid, autoQ, notify, peerStarted bool
 	if !st.Sharing() {
 		if info, ok := s.stopped[peer]; ok && pl == nil && time.Since(info.at) < stoppedGrace {
 			s.mu.Unlock()
-			return // in flight when they stopped
+			return true // in flight when they stopped
 		}
 		delete(s.stopped, peer)
 		tr := s.feeds.Apply(peer, feeds.ShareStart)
@@ -1145,7 +1150,7 @@ func (s *Session) pushVideo(peer string, au []byte) {
 			if notify {
 				s.changed()
 			}
-			return
+			return true
 		}
 		regrid, autoQ = true, true
 	}
@@ -1154,7 +1159,7 @@ func (s *Session) pushVideo(peer string, au []byte) {
 		if pl, err = media.StartPlayer(s.viewLocked()); err != nil {
 			s.mu.Unlock()
 			s.cfg.Log.Error("player", "err", err)
-			return
+			return true
 		}
 		s.players[peer] = pl
 		regrid = regrid || pl.Channel != ""
@@ -1172,7 +1177,7 @@ func (s *Session) pushVideo(peer string, au []byte) {
 	if notify {
 		s.changed()
 	}
-	pl.Push(au)
+	return pl.Push(au)
 }
 
 // viewLocked is how a new player shows its stream (mu held): video windows
@@ -3535,6 +3540,45 @@ func (s *Session) SlotLost() bool {
 	return s.slotLost
 }
 
+// ResumeLost reports whether the session ended because signaling was lost and
+// resume failed for a non-server reason (network, DNS, or timeout).
+func (s *Session) ResumeLost() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resumeLost
+}
+
+// keyChangedEvent marks a member whose identity key changed; the mesh
+// dropped its connection and keys, so it is connecting again.
+func (s *Session) keyChangedEvent(id, name string) {
+	s.mu.Lock()
+	if s.mesh != nil && !s.mesh.HasMember(id) {
+		s.mu.Unlock()
+		return
+	}
+	m := s.members[id]
+	if m == nil {
+		m = &Member{ID: id, Name: name, Quality: "auto", asked: -1, Volume: 1}
+		s.members[id] = m
+	}
+	m.Name = name
+	m.State = "connecting"
+	m.KeyChanged = true
+	s.stopRemoteMediaLocked(id)
+	s.mu.Unlock()
+	s.changed()
+}
+
+// kickedReason tells us who removed us. The name comes from the server, so
+// it is cleaned like our own.
+func kickedReason(by string, ban bool) string {
+	by = identity.CleanName(by)
+	if ban {
+		return by + " removed you from the room and banned you from rejoining."
+	}
+	return by + " removed you from the room."
+}
+
 // EndReason is why the session ended, if not by our leaving (e.g. kicked).
 func (s *Session) EndReason() string {
 	s.mu.Lock()
@@ -3798,14 +3842,22 @@ type Rejoin struct {
 	ShareOptions *ShareOptions     `json:"shareOptions,omitempty"`
 	Audio        audio.Selection   `json:"audio"`
 	Output       string            `json:"output,omitempty"`
+	// Replaces identifies our lost seat to replace on the next join to the
+	// same room. Kept in memory only (never written to disk).
+	Replaces *proto.ReplaceSeat `json:"-"`
 }
 
-// Rejoin returns what to restore after an in-call update.
+// Rejoin returns what to restore after an in-call update or a lost session.
 func (s *Session) Rejoin() Rejoin {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	opts := NormalizeShareOptions(s.shareOpts)
-	return Rejoin{Server: s.cfg.Server, Room: s.sig.Welcome.Room, Password: s.pw, Encrypted: s.mesh != nil && s.mesh.Encrypted(), Source: s.srcKind, Resolution: orRes(cmp.Or(s.resWant, s.res)), Mode: s.mode, ShareOptions: &opts, Audio: s.asel, Output: s.output}
+	var rep *proto.ReplaceSeat
+	if s.lostSeat != nil {
+		cp := *s.lostSeat
+		rep = &cp
+	}
+	return Rejoin{Server: s.cfg.Server, Room: s.sig.Welcome.Room, Password: s.pw, Encrypted: s.mesh != nil && s.mesh.Encrypted(), Source: s.srcKind, Resolution: orRes(cmp.Or(s.resWant, s.res)), Mode: s.mode, ShareOptions: &opts, Audio: s.asel, Output: s.output, Replaces: rep}
 }
 
 // CloseForUpdate is Close telling the server we restart into a new build

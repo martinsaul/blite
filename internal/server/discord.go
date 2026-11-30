@@ -17,7 +17,7 @@ import (
 // none. Anyone can ask: being in the channel is enough, the server doesn't
 // check it.
 func (s *Server) handleChannel(w http.ResponseWriter, r *http.Request) {
-	ip := s.clientIP(r)
+	ip := s.clientKey(r)
 	if s.lookIP.Blocked(ip) {
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return
@@ -45,7 +45,7 @@ const DiscordRedirect = "http://127.0.0.1"
 // on the server. Body: {"code": "..."} or {"refresh": "..."}. The answer is
 // Discord's token JSON, passed through.
 func (s *Server) handleDiscordToken(w http.ResponseWriter, r *http.Request) {
-	ip := s.clientIP(r)
+	ip := s.clientKey(r)
 	if s.lookIP.Blocked(ip) {
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return

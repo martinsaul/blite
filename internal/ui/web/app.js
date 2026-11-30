@@ -59,7 +59,7 @@ async function refresh() {
 function render(st) {
   current = st;
   const s = st.session;
-  connecting = !!(s && (s.reconnecting || (s.members || []).some((m) => m.state === "connecting" || m.state === "reconnecting")));
+  connecting = !!(st.reconnecting || (s && (s.reconnecting || (s.members || []).some((m) => m.state === "connecting" || m.state === "reconnecting"))));
   showBusy();
   $("version").textContent = st.version ? "v" + st.version : "";
   $("updateNudge").hidden = !(s && s.updateRecommended);
@@ -78,7 +78,7 @@ function render(st) {
   if (st.error) showError(st.error);
   if (document.activeElement !== $("myName")) $("myName").value = st.name || "";
   $("myTag").textContent = st.tag ? "#" + st.tag : "";
-  renderReconnecting(s);
+  renderReconnecting(s, !!st.reconnecting);
   if (!s) return;
   $("room").textContent = s.room;
   $("encState").textContent = s.encrypted ? "End-to-end encrypted" : "Not end-to-end encrypted";
@@ -198,7 +198,13 @@ function ownerControls(m, isOwner) {
     b.type = "button";
     b.textContent = label;
     b.title = title;
-    b.onclick = () => { busy(b, true); f().catch(showError).finally(() => busy(b, false)); };
+    b.onclick = () => {
+      showError("");
+      busy(b, true);
+      f().then((r) => { if (r && r.state) render(r.state); })
+        .catch((e) => showError(e.message || String(e)))
+        .finally(() => busy(b, false));
+    };
     box.append(b);
   };
   if (m.state === "connected") {
@@ -218,19 +224,22 @@ function ownerControls(m, isOwner) {
 // renderReconnecting shows a banner while our link to the server, or to a
 // member, is being restored; the call keeps playing underneath.
 let reconnTimer = null;
-function renderReconnecting(s) {
+function renderReconnecting(s, appReconn) {
   const peers = s ? (s.members || []).filter((m) => m.state === "reconnecting").map((m) => m.name) : [];
   const server = !!(s && s.reconnecting);
+  const rejoining = !s && !!appReconn;
   const show = () => {
     const parts = [];
     if (server) {
       const left = Math.max(0, Math.round((Date.parse(s.giveUpAt) - Date.now()) / 1000));
       parts.push("Reconnecting to the server... giving up in " + left + " s. The call keeps going meanwhile.");
+    } else if (rejoining) {
+      parts.push("Reconnecting...");
     }
     if (peers.length) parts.push("Reconnecting to " + peers.join(", ") + "...");
     $("reconnText").textContent = parts.join(" ");
   };
-  $("reconnBanner").hidden = !server && peers.length === 0;
+  $("reconnBanner").hidden = !server && !rejoining && peers.length === 0;
   clearInterval(reconnTimer);
   reconnTimer = null;
   if (server) reconnTimer = setInterval(show, 1000);

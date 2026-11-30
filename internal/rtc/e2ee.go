@@ -40,26 +40,53 @@ type keyMsg struct {
 }
 
 type crypt struct {
+	me   string
 	ex   *e2ee.Exchange
 	ring *e2ee.Keyring
 
 	mu      sync.Mutex
-	cur     *e2ee.SenderKey   // what we encrypt with
-	next    *e2ee.SenderKey   // handed out, switched to after keySwitchDelay
-	peerKX  map[string]string // member -> verified exchange key
-	kxSent  map[string]bool   // members we sent our exchange key to
-	pending map[string]string // sealed keys that arrived before the sender's exchange key
-	owner   map[uint32]string // key id -> member
+	cur     *e2ee.SenderKey            // what we encrypt with
+	next    *e2ee.SenderKey            // handed out, switched to after keySwitchDelay
+	peerKX  map[string]string          // member -> verified exchange key
+	kxSent  map[string]bool            // members we sent our exchange key to
+	pending map[string]string          // sealed keys that arrived before the sender's exchange key
+	kids    map[string]map[uint32]bool // member -> key ids of its sender keys we hold
 
 	switchDelay, grace time.Duration // keySwitchDelay and keyGrace when made
 }
 
-func newCrypt() *crypt {
-	c := &crypt{ex: e2ee.NewExchange(), ring: e2ee.NewKeyring(), cur: e2ee.NewSenderKey(),
-		peerKX: map[string]string{}, kxSent: map[string]bool{}, pending: map[string]string{}, owner: map[uint32]string{},
+func newCrypt(me string) *crypt {
+	c := &crypt{me: me, ex: e2ee.NewExchange(), ring: e2ee.NewKeyring(), cur: e2ee.NewSenderKey(),
+		peerKX: map[string]string{}, kxSent: map[string]bool{}, pending: map[string]string{}, kids: map[string]map[uint32]bool{},
 		switchDelay: keySwitchDelay, grace: keyGrace}
-	c.ring.Add(c.cur.KID, c.cur.Key) // we decode our own frames too (a relay's renditions loop back in tests)
+	c.addKID(me, c.cur.KID)
+	c.ring.AddFor(me, c.cur.KID, c.cur.Key) // we decode our own frames too (a relay's renditions loop back in tests)
 	return c
+}
+
+// addKID notes that we hold member's key kid (c.mu held, or before use).
+func (c *crypt) addKID(member string, kid uint32) {
+	if c.kids[member] == nil {
+		c.kids[member] = map[uint32]bool{}
+	}
+	c.kids[member][kid] = true
+}
+
+// retireKID retires member's key kid (c.mu held).
+func (c *crypt) retireKID(member string, kid uint32, grace time.Duration) {
+	c.ring.RetireFor(member, kid, grace)
+	delete(c.kids[member], kid)
+	if len(c.kids[member]) == 0 {
+		delete(c.kids, member)
+	}
+}
+
+// retireAll retires every key of member (c.mu held).
+func (c *crypt) retireAll(member string, grace time.Duration) {
+	for kid := range c.kids[member] {
+		c.ring.RetireFor(member, kid, grace)
+	}
+	delete(c.kids, member)
 }
 
 func (c *crypt) sender() *e2ee.SenderKey {
@@ -138,15 +165,12 @@ func (m *Mesh) gotKey(peer string, k keyMsg) {
 		m.opt.Log.Warn("e2ee: can't open sender key", "peer", peer, "err", err)
 		return
 	}
+	// Keys are held per sender: another member announcing the same key id
+	// doesn't touch this one.
 	c.mu.Lock()
-	if o, taken := c.owner[kid]; taken && o != peer {
-		c.mu.Unlock()
-		m.opt.Log.Warn("e2ee: key id already used by another member", "peer", peer, "owner", o)
-		return
-	}
-	c.owner[kid] = peer
+	c.ring.AddFor(peer, kid, key)
+	c.addKID(peer, kid)
 	c.mu.Unlock()
-	c.ring.Add(kid, key)
 	m.opt.Log.Info("e2ee: got sender key", "peer", peer)
 	m.pliUpstream(peer, srcScreen)
 }
@@ -158,12 +182,7 @@ func (m *Mesh) cryptForget(peer string, grace time.Duration) {
 	delete(c.peerKX, peer)
 	delete(c.kxSent, peer)
 	delete(c.pending, peer)
-	for kid, o := range c.owner {
-		if o == peer {
-			c.ring.Retire(kid, grace)
-			delete(c.owner, kid)
-		}
-	}
+	c.retireAll(peer, grace)
 	c.mu.Unlock()
 }
 
@@ -173,9 +192,13 @@ func (m *Mesh) cryptRotate() {
 	c := m.crypt
 	delay, grace := c.switchDelay, c.grace
 	c.mu.Lock()
+	if prev := c.next; prev != nil {
+		c.retireKID(c.me, prev.KID, 0)
+	}
 	next := e2ee.NewSenderKey()
 	c.next = next
-	c.ring.Add(next.KID, next.Key)
+	c.addKID(c.me, next.KID)
+	c.ring.AddFor(c.me, next.KID, next.Key)
 	peers := make(map[string]string, len(c.peerKX))
 	for p, pub := range c.peerKX {
 		peers[p] = pub
@@ -192,7 +215,7 @@ func (m *Mesh) cryptRotate() {
 		}
 		old := c.cur
 		c.cur, c.next = next, nil
-		c.ring.Retire(old.KID, grace)
+		c.retireKID(c.me, old.KID, grace)
 	})
 }
 
@@ -218,12 +241,22 @@ func (m *Mesh) encAudio(f []byte) []byte {
 	return m.crypt.sender().EncryptAudio(f)
 }
 
-// decVideo and decAudio decrypt what we received; ok false = drop it.
-func (m *Mesh) decVideo(au []byte) ([]byte, bool) {
+// decVideo and decAudio decrypt what we received for origin; ok false = drop it.
+// Video arriving via a relay may be sealed with the relay's sender key when we
+// asked that relay to transcode origin's stream (transcoder != "").
+func (m *Mesh) decVideo(origin, transcoder string, au []byte) ([]byte, bool) {
 	if m.crypt == nil {
 		return au, true
 	}
-	out, err := m.crypt.ring.DecryptVideo(au)
+	var (
+		out []byte
+		err error
+	)
+	if transcoder != "" {
+		out, err = m.crypt.ring.DecryptVideoFromAny(au, origin, transcoder)
+	} else {
+		out, err = m.crypt.ring.DecryptVideoFrom(origin, au)
+	}
 	if err != nil {
 		m.logDecrypt(err)
 		return nil, false
@@ -231,11 +264,11 @@ func (m *Mesh) decVideo(au []byte) ([]byte, bool) {
 	return out, true
 }
 
-func (m *Mesh) decAudio(f []byte) ([]byte, bool) {
+func (m *Mesh) decAudio(origin string, f []byte) ([]byte, bool) {
 	if m.crypt == nil {
 		return f, true
 	}
-	out, err := m.crypt.ring.DecryptAudio(f)
+	out, err := m.crypt.ring.DecryptAudioFrom(origin, f)
 	if err != nil {
 		m.logDecrypt(err)
 		return nil, false
@@ -279,11 +312,6 @@ func (m *Mesh) ForgetKeysOf(peer string) {
 	c := m.crypt
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for kid, o := range c.owner {
-		if o == peer {
-			c.ring.Retire(kid, 0)
-			delete(c.owner, kid)
-		}
-	}
+	c.retireAll(peer, 0)
 	delete(c.peerKX, peer)
 }

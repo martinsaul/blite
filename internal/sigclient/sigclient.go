@@ -9,6 +9,7 @@ package sigclient
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,20 +18,30 @@ import (
 	"net/http"
 	neturl "net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"blite/internal/identity"
 	"blite/internal/proto"
 	"blite/internal/redact"
+	"blite/internal/room"
 )
 
-// ResumeWindow matches the server's slot grace period.
-const ResumeWindow = 55 * time.Second
+// ResumeWindow is how long the client retries resuming its slot after a
+// socket drop. Longer than the server's 60 s ResumeGrace because the server
+// may take 30-75 s to notice a silent drop; a server resume_failed ends it
+// immediately. (var for tests.)
+var ResumeWindow = 90 * time.Second
 
 // DefaultRenew is Options.Renew when it is 0: well inside the 2 h some
 // load balancers allow a WebSocket.
 const DefaultRenew = time.Hour
+
+// DefaultHeartbeat is Options.Heartbeat when it is 0: well inside the
+// server's 75 s idle timeout.
+const DefaultHeartbeat = 25 * time.Second
 
 // pingEvery keeps the socket from looking idle to servers and proxies that
 // don't ping themselves and only count client traffic (some drop a
@@ -85,7 +96,10 @@ type Client struct {
 	// renewed carries a renewal's welcome to run, which handles it as a
 	// resume once the old socket is closed.
 	renewed chan seated
-	done    chan struct{} // closed when run ends
+	// hbSupported records whether the current server advertised
+	// Welcome.Heartbeat.
+	hbSupported atomic.Bool
+	done        chan struct{} // closed when run ends
 }
 
 type seated struct {
@@ -97,6 +111,9 @@ type seated struct {
 // Options for Dial. HTTPClient may be nil.
 type Options struct {
 	HTTPClient *http.Client
+	// Identity, when set, signs Create/Join with an IDProof proving
+	// possession of IDKey.
+	Identity identity.Key
 	// OnState is told "reconnecting" / "connected" while resuming.
 	OnState func(string)
 	// OnDrop is told why the socket dropped, before a resume.
@@ -104,17 +121,46 @@ type Options struct {
 	// Renew moves the session to a fresh socket this often, give or take
 	// 10% (0 = DefaultRenew, < 0 = never). Members see nothing.
 	Renew time.Duration
+	// Heartbeat sends app-level liveness pings ("hb") this often when the
+	// server advertises Welcome.Heartbeat (0 = DefaultHeartbeat, < 0 = never).
+	Heartbeat time.Duration
+}
+
+func signSeatProof(url, op, roomCode string, key identity.Key, idKey string) (idKeyOut, idProof string, idTime int64) {
+	if len(key.Private) == 0 {
+		return idKey, "", 0
+	}
+	pub := key.Public()
+	if idKey == "" {
+		idKey = pub
+	}
+	if idKey != pub {
+		return idKey, "", 0
+	}
+	t := time.Now().Unix()
+	msg := proto.IDProofMessage(proto.ProofHost(url), op, roomCode, t, idKey)
+	return idKey, base64.StdEncoding.EncodeToString(key.Sign(proto.IDProofPurpose, msg)), t
 }
 
 // Create dials url and creates a room.
 func Create(ctx context.Context, url string, m proto.Create, o Options) (*Client, error) {
 	m.T = proto.TCreate
+	if m.IDProof == "" && len(o.Identity.Private) > 0 {
+		code := ""
+		if m.Room != "" {
+			code = room.NormalizeCode(m.Room)
+		}
+		m.IDKey, m.IDProof, m.IDTime = signSeatProof(url, proto.TCreate, code, o.Identity, m.IDKey)
+	}
 	return enter(ctx, url, m, o)
 }
 
 // Join dials url and joins a room.
 func Join(ctx context.Context, url string, m proto.Join, o Options) (*Client, error) {
 	m.T = proto.TJoin
+	if m.IDProof == "" && len(o.Identity.Private) > 0 {
+		m.IDKey, m.IDProof, m.IDTime = signSeatProof(url, proto.TJoin, room.NormalizeCode(m.Room), o.Identity, m.IDKey)
+	}
 	return enter(ctx, url, m, o)
 }
 
@@ -181,6 +227,9 @@ type ServerError string
 
 func (e ServerError) Error() string { return "server: " + string(e) }
 
+// errResumeFailed marks an Event.Err produced when resume() fails.
+var errResumeFailed = errors.New("resume failed")
+
 // SlotLost reports whether err (an Event.Err) ended the session because
 // the server no longer had our slot when we resumed (resume_failed): it
 // restarted without our room, or another server held us meanwhile. The
@@ -188,6 +237,20 @@ func (e ServerError) Error() string { return "server: " + string(e) }
 func SlotLost(err error) bool {
 	var se ServerError
 	return errors.As(err, &se) && se == proto.ErrResumeFail
+}
+
+// ResumeFailed reports whether err (an Event.Err) ended the session because
+// signaling was lost and resume() failed (for any reason: server refusal or
+// network/DNS/timeout).
+func ResumeFailed(err error) bool {
+	return errors.Is(err, errResumeFailed)
+}
+
+// IsAnyServerError reports whether err wraps any ServerError returned by the
+// server.
+func IsAnyServerError(err error) bool {
+	var se ServerError
+	return errors.As(err, &se)
 }
 
 // maxEarly caps the messages we keep that arrive before the welcome: the
@@ -230,6 +293,11 @@ func dialSeat(ctx context.Context, url string, first any, o Options) (*websocket
 				ws.CloseNow()
 				return nil, w, nil, fmt.Errorf("%w: %w", errSent, err)
 			}
+			if w.V > proto.Version {
+				// A newer protocol than ours: only an update can talk to it.
+				ws.CloseNow()
+				return nil, w, nil, fmt.Errorf("%w: %w", errSent, ServerError(proto.ErrUpdateRequired))
+			}
 			return ws, w, early, nil
 		case proto.TError:
 			var e proto.Error
@@ -251,6 +319,7 @@ func enter(ctx context.Context, url string, first any, o Options) (*Client, erro
 		return nil, err
 	}
 	c := &Client{Welcome: w, Events: make(chan Event, 64), url: url, opt: o, ws: ws, early: early, left: make(chan struct{}), kicked: make(chan struct{}), renewed: make(chan seated, 1), done: make(chan struct{})}
+	c.hbSupported.Store(w.Heartbeat)
 	go c.run()
 	go c.keepalive()
 	return c, nil
@@ -313,11 +382,16 @@ func (c *Client) run() {
 			var rerr error
 			if ws, w, rerr = c.resume(); rerr != nil {
 				c.rmu.Unlock()
-				c.Events <- Event{Err: fmt.Errorf("signaling lost (%v); resume failed: %w", err, rerr)}
+				if c.hasLeft() {
+					c.Events <- Event{Err: errors.New("left")}
+					return
+				}
+				c.Events <- Event{Err: fmt.Errorf("signaling lost (%v); %w: %w", err, errResumeFailed, rerr)}
 				return
 			}
 			c.state("connected")
 		}
+		c.hbSupported.Store(w.Heartbeat)
 		c.rmu.Unlock()
 		c.Events <- Event{Resumed: w.Peers}
 		if w.Plan != nil {
@@ -340,7 +414,16 @@ func (c *Client) resume() (*websocket.Conn, proto.Welcome, error) {
 			return nil, proto.Welcome{}, errors.New("left")
 		}
 		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		doneDial := make(chan struct{})
+		go func() {
+			select {
+			case <-c.left:
+				cancel()
+			case <-doneDial:
+			}
+		}()
 		ws, w, early, err := dialSeat(ctx, c.url, msg, c.opt)
+		close(doneDial)
 		cancel()
 		if err == nil {
 			c.wmu.Lock()
@@ -356,7 +439,13 @@ func (c *Client) resume() (*websocket.Conn, proto.Welcome, error) {
 		if time.Now().Add(wait).After(deadline) {
 			return nil, w, err
 		}
-		time.Sleep(wait)
+		timer := time.NewTimer(wait)
+		select {
+		case <-c.left:
+			timer.Stop()
+			return nil, proto.Welcome{}, errors.New("left")
+		case <-timer.C:
+		}
 		if wait < 5*time.Second {
 			wait *= 2
 		}
@@ -367,12 +456,22 @@ func (c *Client) resumeMsg() proto.Resume {
 	return proto.Resume{T: proto.TResume, Room: c.Welcome.Room, PeerID: c.Welcome.PeerID, Token: c.Welcome.Resume}
 }
 
-// keepalive pings every pingEvery and renews the socket every Options.Renew
-// until the session ends.
+// keepalive sends app-level heartbeats, pings every pingEvery and renews the
+// socket every Options.Renew until the session ends.
 func (c *Client) keepalive() {
 	every := c.opt.Renew
 	if every == 0 {
 		every = DefaultRenew
+	}
+	hbEvery := c.opt.Heartbeat
+	if hbEvery == 0 {
+		hbEvery = DefaultHeartbeat
+	}
+	var hbC <-chan time.Time
+	if hbEvery > 0 {
+		hbt := time.NewTicker(hbEvery)
+		defer hbt.Stop()
+		hbC = hbt.C
 	}
 	tick := time.Minute
 	if every > 0 && every < tick {
@@ -385,6 +484,11 @@ func (c *Client) keepalive() {
 		select {
 		case <-c.done:
 			return
+		case <-hbC:
+			if c.hbSupported.Load() && !c.hasLeft() {
+				_ = c.send(proto.Envelope{T: proto.THeartbeat})
+			}
+			continue
 		case <-t.C:
 		}
 		now := time.Now()

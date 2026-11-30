@@ -1057,3 +1057,71 @@ func TestCrashReportAskDefaultAnonymousAndPersistence(t *testing.T) {
 		t.Fatalf("always mode reports = %+v", received)
 	}
 }
+
+func TestFeedbackNameHonorsAnonymize(t *testing.T) {
+	cfgDir := t.TempDir()
+	t.Setenv("HOME", cfgDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	t.Setenv("APPDATA", cfgDir)
+
+	var (
+		mu       sync.Mutex
+		received []proto.Report
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/report" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		var rep proto.Report
+		if err := json.NewDecoder(r.Body).Decode(&rep); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		received = append(received, rep)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer ts.Close()
+
+	rep := &reporter{
+		server: "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws",
+		base:   proto.Report{Platform: "linux", Version: "0.1.0", Build: 100},
+		name:   func() string { return "alice#1234" },
+		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	// Default setting (AnonymizeLogs unset -> true): feedback is anonymous.
+	if err := rep.feedback(context.Background(), "idea", "dark theme please", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// User turned anonymize off: feedback includes display name.
+	if err := app.SaveAnonymizeLogs(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := rep.feedback(context.Background(), "problem", "audio crackles", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// User turned anonymize back on: feedback is anonymous again.
+	if err := app.SaveAnonymizeLogs(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := rep.feedback(context.Background(), "idea", "more presets", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 3 {
+		t.Fatalf("received %d reports, want 3", len(received))
+	}
+	wantNames := []string{"anonymous", "alice#1234", "anonymous"}
+	for i, want := range wantNames {
+		if received[i].Name != want {
+			t.Errorf("report[%d].Name = %q, want %q", i, received[i].Name, want)
+		}
+	}
+}

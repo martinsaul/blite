@@ -258,7 +258,8 @@ func configFromEnv(getenv func(string) string) (cfg server.Config, exitCode int,
 		MinRecommendedBuild: minRec,
 		MaxPeers:            maxPeers,
 		HostKey:             getenv("BLITE_HOST_KEY"),
-		SiteAliases:         siteAliases(getenv("BLITE_SITE_ALIASES")),
+		SiteAliases:         hostList(getenv("BLITE_SITE_ALIASES")),
+		PublicHosts:         hostList(getenv("BLITE_PUBLIC_HOSTS")),
 		ReportDir:           getenv("BLITE_REPORT_DIR"),
 		ReportMaxBytes:      reportMaxBytes,
 		DiscordClientID:     getenv("BLITE_DISCORD_CLIENT_ID"),
@@ -300,8 +301,8 @@ func iceFrom(getenv func(string) string) (turn.Provider, error) {
 	return turn.DefaultSTUN, nil
 }
 
-// siteAliases splits a comma-separated host list.
-func siteAliases(v string) []string {
+// hostList splits a comma-separated host list.
+func hostList(v string) []string {
 	var out []string
 	for _, h := range strings.Split(v, ",") {
 		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {

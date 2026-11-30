@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,11 +33,19 @@ const (
 	tagSize  = 16
 	trailer  = 0x80
 	overhead = hdrSize + tagSize + 1
+
+	// Replay windows per KID (RFC 6479 sliding bitmap). Counters are assigned
+	// per NAL unit and shared across layers and relay transcodes, so video
+	// gets 2048 to cover multi-slice 4K keyframes and cross-track skew.
+	videoReplayWindow = 2048
+	audioReplayWindow = 256
 )
 
 var (
-	ErrNoKey    = errors.New("e2ee: no key for this frame")
-	ErrBadFrame = errors.New("e2ee: malformed or tampered frame")
+	ErrNoKey       = errors.New("e2ee: no key for this frame")
+	ErrBadFrame    = errors.New("e2ee: malformed or tampered frame")
+	ErrWrongSender = errors.New("e2ee: frame key does not belong to expected sender")
+	ErrReplay      = errors.New("e2ee: replayed or out-of-window frame")
 )
 
 // SenderKey encrypts our frames. Safe for concurrent use.
@@ -88,70 +97,290 @@ func aad(prefix, h []byte) []byte {
 	return append(append(make([]byte, 0, len(prefix)+len(h)), prefix...), h...)
 }
 
-// Keyring holds the keys of the senders we can decrypt.
+// replayWindow is an RFC 6479 sliding-bitmap anti-replay window.
+// len(bits) must be size/64 + 1 (with size a positive multiple of 64) so the
+// oldest block in [max-size+1, max] never shares a slot with max's block.
+type replayWindow struct {
+	size uint64
+	max  uint64
+	seen bool
+	bits []uint64
+}
+
+// check reports whether ctr is fresh (not yet seen and within the window)
+// without modifying the window.
+func (w *replayWindow) check(ctr uint64) bool {
+	if !w.seen || ctr > w.max {
+		return true
+	}
+	if w.max-ctr >= w.size {
+		return false
+	}
+	blk := ctr >> 6
+	return w.bits[blk%uint64(len(w.bits))]&(1<<(ctr&63)) == 0
+}
+
+// accept records ctr if it is fresh and within the window.
+func (w *replayWindow) accept(ctr uint64) bool {
+	n := uint64(len(w.bits))
+	if !w.seen {
+		w.seen = true
+		w.max = ctr
+		w.bits[(ctr>>6)%n] = 1 << (ctr & 63)
+		return true
+	}
+	if ctr > w.max {
+		oldBlk := w.max >> 6
+		newBlk := ctr >> 6
+		diff := newBlk - oldBlk
+		if diff >= n {
+			clear(w.bits)
+		} else {
+			for i := uint64(1); i <= diff; i++ {
+				w.bits[(oldBlk+i)%n] = 0
+			}
+		}
+		w.max = ctr
+		w.bits[newBlk%n] |= 1 << (ctr & 63)
+		return true
+	}
+	if w.max-ctr >= w.size {
+		return false
+	}
+	idx := (ctr >> 6) % n
+	bit := uint64(1) << (ctr & 63)
+	if w.bits[idx]&bit != 0 {
+		return false
+	}
+	w.bits[idx] |= bit
+	return true
+}
+
+// canAcceptBatch reports whether every counter in ctrs can be accepted
+// together (each fresh, all distinct, and spanning less than w.size).
+func (w *replayWindow) canAcceptBatch(ctrs []uint64) bool {
+	if len(ctrs) == 0 {
+		return true
+	}
+	minC, maxC := ctrs[0], ctrs[0]
+	for i, c := range ctrs {
+		if !w.check(c) {
+			return false
+		}
+		for j := range i {
+			if ctrs[j] == c {
+				return false
+			}
+		}
+		if c < minC {
+			minC = c
+		}
+		if c > maxC {
+			maxC = c
+		}
+	}
+	return maxC-minC < w.size
+}
+
+// acceptBatch atomically accepts all counters in ctrs, or rejects all of them
+// without modifying the window.
+func (w *replayWindow) acceptBatch(ctrs []uint64) bool {
+	if len(ctrs) == 1 {
+		return w.accept(ctrs[0])
+	}
+	if !w.canAcceptBatch(ctrs) {
+		return false
+	}
+	for _, c := range ctrs {
+		w.accept(c)
+	}
+	return true
+}
+
+// Keyring holds the keys of the senders we can decrypt, per sender and key
+// id: a member announcing another member's key id can't displace that
+// member's key.
 type Keyring struct {
 	mu   sync.RWMutex
-	keys map[uint32]*ringKey
+	keys map[uint32]map[string]*ringKey // kid -> owner -> key
 }
 
 type ringKey struct {
 	aead    cipher.AEAD
+	key     [KeySize]byte
+	owner   string
 	expires time.Time // zero = current
+
+	mu        sync.Mutex
+	videoWin  replayWindow
+	audioWin  replayWindow
+	videoBits [videoReplayWindow/64 + 1]uint64
+	audioBits [audioReplayWindow/64 + 1]uint64
 }
 
-func NewKeyring() *Keyring { return &Keyring{keys: map[uint32]*ringKey{}} }
+func newRingKey(owner string, k [KeySize]byte) *ringKey {
+	rk := &ringKey{aead: newAEAD(k), key: k, owner: owner}
+	rk.videoWin = replayWindow{size: videoReplayWindow, bits: rk.videoBits[:]}
+	rk.audioWin = replayWindow{size: audioReplayWindow, bits: rk.audioBits[:]}
+	return rk
+}
 
-// Add installs a key.
+func (k *ringKey) live(now time.Time) bool { return k.expires.IsZero() || now.Before(k.expires) }
+
+func NewKeyring() *Keyring { return &Keyring{keys: map[uint32]map[string]*ringKey{}} }
+
+// Add installs a key without binding it to a specific owner.
 func (r *Keyring) Add(kid uint32, k [KeySize]byte) {
-	r.mu.Lock()
-	r.keys[kid] = &ringKey{aead: newAEAD(k)}
-	r.mu.Unlock()
+	r.AddFor("", kid, k)
 }
 
-// Retire keeps kid usable for grace (frames still in flight), then drops
-// it. It also drops keys whose grace ended.
-func (r *Keyring) Retire(kid uint32, grace time.Duration) {
+// AddFor installs owner's key kid, replacing owner's previous key under that
+// id. Keys of other owners are untouched, whatever their id. Installing the
+// exact same (owner, kid, key) again is a no-op so replayed key messages
+// cannot reset the replay window.
+func (r *Keyring) AddFor(owner string, kid uint32, k [KeySize]byte) {
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if k := r.keys[kid]; k != nil {
-		k.expires = now.Add(grace)
+	r.sweepLocked(now)
+	byOwner := r.keys[kid]
+	if byOwner == nil {
+		byOwner = map[string]*ringKey{}
+		r.keys[kid] = byOwner
 	}
-	for id, k := range r.keys {
-		if !k.expires.IsZero() && now.After(k.expires) {
-			delete(r.keys, id)
+	if existing := byOwner[owner]; existing != nil && existing.key == k {
+		return
+	}
+	byOwner[owner] = newRingKey(owner, k)
+}
+
+// Retire keeps every key under kid usable for grace (frames still in
+// flight), then drops them. It also drops keys whose grace ended.
+func (r *Keyring) Retire(kid uint32, grace time.Duration) {
+	r.retire(kid, grace, func(string) bool { return true })
+}
+
+// RetireFor is Retire for owner's key kid only.
+func (r *Keyring) RetireFor(owner string, kid uint32, grace time.Duration) {
+	r.retire(kid, grace, func(o string) bool { return o == owner })
+}
+
+func (r *Keyring) retire(kid uint32, grace time.Duration, match func(owner string) bool) {
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for o, k := range r.keys[kid] {
+		if !match(o) {
+			continue
+		}
+		if grace <= 0 {
+			delete(r.keys[kid], o)
+		} else {
+			k.expires = now.Add(grace)
+		}
+	}
+	r.sweepLocked(now)
+}
+
+func (r *Keyring) sweepLocked(now time.Time) {
+	for kid, byOwner := range r.keys {
+		for o, k := range byOwner {
+			if !k.live(now) {
+				delete(byOwner, o)
+			}
+		}
+		if len(byOwner) == 0 {
+			delete(r.keys, kid)
 		}
 	}
 }
 
-// Has reports whether kid is usable.
-func (r *Keyring) Has(kid uint32) bool { return r.get(kid) != nil }
-
-func (r *Keyring) get(kid uint32) cipher.AEAD {
+// Has reports whether some owner's key kid is usable.
+func (r *Keyring) Has(kid uint32) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	k := r.keys[kid]
-	if k == nil || (!k.expires.IsZero() && time.Now().After(k.expires)) {
-		return nil
+	now := time.Now()
+	for _, k := range r.keys[kid] {
+		if k.live(now) {
+			return true
+		}
 	}
-	return k.aead
+	return false
 }
 
-// open checks and decrypts hdr | ciphertext | tag; prefix as in seal.
-func (r *Keyring) open(dst, prefix, b []byte) ([]byte, error) {
+// HasFor reports whether owner's key kid is usable.
+func (r *Keyring) HasFor(owner string, kid uint32) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	k := r.keys[kid][owner]
+	return k != nil && k.live(time.Now())
+}
+
+// candidates are the usable keys under kid a frame may be opened with: those
+// of origins when checkOwner, else any.
+func (r *Keyring) candidates(kid uint32, checkOwner bool, origins []string) ([]*ringKey, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	now := time.Now()
+	byOwner := r.keys[kid]
+	var out []*ringKey
+	if checkOwner {
+		for _, o := range origins {
+			if k := byOwner[o]; o != "" && k != nil && k.live(now) && !slices.Contains(out, k) {
+				out = append(out, k)
+			}
+		}
+	} else {
+		for _, k := range byOwner {
+			if k.live(now) {
+				out = append(out, k)
+			}
+		}
+	}
+	if len(out) > 0 {
+		return out, nil
+	}
+	for _, k := range byOwner {
+		if k.live(now) {
+			return nil, ErrWrongSender
+		}
+	}
+	return nil, ErrNoKey
+}
+
+// openNAL checks key, owner, and replay window (without advancing it) and
+// decrypts hdr | ciphertext | tag; prefix as in seal. Callers must commit
+// (rk, ctr) to the appropriate replay window after all AEAD opens succeed.
+func (r *Keyring) openPart(dst, prefix, b []byte, video, checkOwner bool, origins []string) ([]byte, *ringKey, uint32, uint64, error) {
 	if len(b) < hdrSize+tagSize {
-		return nil, ErrBadFrame
+		return nil, nil, 0, 0, ErrBadFrame
 	}
 	kid := binary.BigEndian.Uint32(b[:4])
-	a := r.get(kid)
-	if a == nil {
-		return nil, ErrNoKey
-	}
-	out, err := a.Open(dst, nonce(binary.BigEndian.Uint64(b[4:hdrSize])), b[hdrSize:], aad(prefix, b[:hdrSize]))
+	ctr := binary.BigEndian.Uint64(b[4:hdrSize])
+	rks, err := r.candidates(kid, checkOwner, origins)
 	if err != nil {
-		return nil, ErrBadFrame
+		return nil, nil, 0, 0, err
 	}
-	return out, nil
+	err = ErrBadFrame
+	for _, rk := range rks {
+		rk.mu.Lock()
+		var fresh bool
+		if video {
+			fresh = rk.videoWin.check(ctr)
+		} else {
+			fresh = rk.audioWin.check(ctr)
+		}
+		rk.mu.Unlock()
+		if !fresh {
+			err = ErrReplay
+			continue
+		}
+		out, oerr := rk.aead.Open(dst, nonce(ctr), b[hdrSize:], aad(prefix, b[:hdrSize]))
+		if oerr == nil {
+			return out, rk, kid, ctr, nil
+		}
+	}
+	return nil, nil, 0, 0, err
 }
 
 // FrameKID is the key id an encrypted audio frame or video access unit
@@ -179,9 +408,28 @@ func (s *SenderKey) EncryptAudio(p []byte) []byte {
 	return s.seal(make([]byte, 0, len(p)+hdrSize+tagSize), nil, p)
 }
 
-// DecryptAudio opens one Opus frame.
+// DecryptAudio opens one Opus frame without restricting the key's owner.
 func (r *Keyring) DecryptAudio(b []byte) ([]byte, error) {
-	return r.open(nil, nil, b)
+	return r.decryptAudio(false, nil, b)
+}
+
+// DecryptAudioFrom opens one Opus frame and requires its KID to belong to origin.
+func (r *Keyring) DecryptAudioFrom(origin string, b []byte) ([]byte, error) {
+	return r.decryptAudio(true, []string{origin}, b)
+}
+
+func (r *Keyring) decryptAudio(checkOwner bool, origins []string, b []byte) ([]byte, error) {
+	out, rk, _, ctr, err := r.openPart(nil, nil, b, false, checkOwner, origins)
+	if err != nil {
+		return nil, err
+	}
+	rk.mu.Lock()
+	ok := rk.audioWin.accept(ctr)
+	rk.mu.Unlock()
+	if !ok {
+		return nil, ErrReplay
+	}
+	return out, nil
 }
 
 var startCode = []byte{0, 0, 0, 1}
@@ -203,14 +451,38 @@ func (s *SenderKey) EncryptVideo(au []byte) []byte {
 	return out
 }
 
-// DecryptVideo opens an access unit sealed by EncryptVideo. Any NAL that
-// fails fails the whole unit.
+// DecryptVideo opens an access unit sealed by EncryptVideo without restricting
+// the key's owner. Any NAL that fails fails the whole unit.
 func (r *Keyring) DecryptVideo(au []byte) ([]byte, error) {
+	return r.decryptVideo(false, nil, au)
+}
+
+// DecryptVideoFrom opens an access unit and requires every NAL's KID to belong
+// to origin.
+func (r *Keyring) DecryptVideoFrom(origin string, au []byte) ([]byte, error) {
+	return r.decryptVideo(true, []string{origin}, au)
+}
+
+// DecryptVideoFromAny opens an access unit and requires every NAL's KID to
+// belong to one of origins (e.g. an origin or its authorized transcoding relay).
+func (r *Keyring) DecryptVideoFromAny(au []byte, origins ...string) ([]byte, error) {
+	return r.decryptVideo(true, origins, au)
+}
+
+type nalCommit struct {
+	rk  *ringKey
+	kid uint32
+	ctr uint64
+}
+
+func (r *Keyring) decryptVideo(checkOwner bool, origins []string, au []byte) ([]byte, error) {
 	nals := splitNALs(au)
 	if len(nals) == 0 {
 		return nil, ErrBadFrame
 	}
 	out := make([]byte, 0, len(au))
+	var commitBuf [8]nalCommit
+	commits := commitBuf[:0]
 	for _, n := range nals {
 		if len(n) < 2 {
 			return nil, ErrBadFrame
@@ -221,12 +493,93 @@ func (r *Keyring) DecryptVideo(au []byte) ([]byte, error) {
 		}
 		out = append(out, startCode...)
 		out = append(out, n[0])
-		var err error
-		if out, err = r.open(out, n[:1], body[:len(body)-1]); err != nil {
+		var (
+			rk  *ringKey
+			kid uint32
+			ctr uint64
+			err error
+		)
+		out, rk, kid, ctr, err = r.openPart(out, n[:1], body[:len(body)-1], true, checkOwner, origins)
+		if err != nil {
 			return nil, err
 		}
+		commits = append(commits, nalCommit{rk: rk, kid: kid, ctr: ctr})
+	}
+	if !commitVideoReplay(commits) {
+		return nil, ErrReplay
 	}
 	return out, nil
+}
+
+// commitVideoReplay atomically records all NAL counters of an authenticated
+// access unit, returning false without mutating any window on replay.
+func commitVideoReplay(commits []nalCommit) bool {
+	if len(commits) == 0 {
+		return true
+	}
+	first := commits[0].rk
+	sameKey := true
+	for _, c := range commits[1:] {
+		if c.rk != first {
+			sameKey = false
+			break
+		}
+	}
+	if sameKey {
+		var ctrBuf [8]uint64
+		ctrs := ctrBuf[:0]
+		for _, c := range commits {
+			ctrs = append(ctrs, c.ctr)
+		}
+		first.mu.Lock()
+		ok := first.videoWin.acceptBatch(ctrs)
+		first.mu.Unlock()
+		return ok
+	}
+	// Multi-KID access unit: group by key and lock in ascending KID order.
+	type keyGroup struct {
+		rk   *ringKey
+		kid  uint32
+		ctrs []uint64
+	}
+	var groups []keyGroup
+	for _, c := range commits {
+		found := false
+		for i := range groups {
+			if groups[i].rk == c.rk {
+				groups[i].ctrs = append(groups[i].ctrs, c.ctr)
+				found = true
+				break
+			}
+		}
+		if !found {
+			groups = append(groups, keyGroup{rk: c.rk, kid: c.kid, ctrs: []uint64{c.ctr}})
+		}
+	}
+	slices.SortFunc(groups, func(a, b keyGroup) int {
+		if a.kid < b.kid {
+			return -1
+		}
+		if a.kid > b.kid {
+			return 1
+		}
+		return 0
+	})
+	for i := range groups {
+		groups[i].rk.mu.Lock()
+		defer groups[i].rk.mu.Unlock()
+	}
+	for i := range groups {
+		if !groups[i].rk.videoWin.canAcceptBatch(groups[i].ctrs) {
+			return false
+		}
+	}
+	for i := range groups {
+		for _, ctr := range groups[i].ctrs {
+			groups[i].rk.videoWin.accept(ctr)
+		}
+	}
+	return true
 }
 
 // splitNALs returns the NAL units of an Annex B stream (3- or 4-byte start

@@ -387,10 +387,13 @@ func (u *UI) activeHelpButton() *iconDotButton {
 
 // do runs f off the UI goroutine and shows its error, if any.
 func (u *UI) do(f func() error) {
+	u.bg.Add(1)
 	go func() {
 		if err := f(); err != nil {
-			u.later(func() { u.showErr(err) })
+			u.laterDone(func() { u.showErr(err) })
+			return
 		}
+		u.bg.Done()
 	}()
 }
 

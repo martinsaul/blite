@@ -20,7 +20,9 @@ import (
 
 	"github.com/coder/websocket"
 
+	"blite/internal/identity"
 	"blite/internal/proto"
+	"blite/internal/room"
 	"blite/internal/server"
 )
 
@@ -359,13 +361,171 @@ func TestLeaveFastWhenServerCloses(t *testing.T) {
 
 // SlotLost tells a refused resume apart from other ends.
 func TestSlotLost(t *testing.T) {
-	lost := fmt.Errorf("signaling lost (EOF); resume failed: %w", fmt.Errorf("%w: %w", errSent, ServerError(proto.ErrResumeFail)))
-	if !SlotLost(lost) {
-		t.Fatal("resume_failed not seen")
+	lost := fmt.Errorf("signaling lost (EOF); %w: %w", errResumeFailed, fmt.Errorf("%w: %w", errSent, ServerError(proto.ErrResumeFail)))
+	if !SlotLost(lost) || !ResumeFailed(lost) || !IsAnyServerError(lost) {
+		t.Fatalf("resume_failed: SlotLost=%v ResumeFailed=%v ServerErr=%v", SlotLost(lost), ResumeFailed(lost), IsAnyServerError(lost))
+	}
+	netErr := fmt.Errorf("signaling lost (EOF); %w: %w", errResumeFailed, errors.New("dial: no such host"))
+	if SlotLost(netErr) || !ResumeFailed(netErr) || IsAnyServerError(netErr) {
+		t.Fatalf("network failure: SlotLost=%v ResumeFailed=%v ServerErr=%v", SlotLost(netErr), ResumeFailed(netErr), IsAnyServerError(netErr))
 	}
 	for _, err := range []error{errors.New("left"), errors.New("kicked"), ServerError(proto.ErrNoRoom), nil} {
 		if SlotLost(err) {
 			t.Fatalf("SlotLost(%v)", err)
 		}
+		if ResumeFailed(err) {
+			t.Fatalf("ResumeFailed(%v)", err)
+		}
 	}
+	if ResumeWindow != 90*time.Second {
+		t.Fatalf("ResumeWindow = %v, want 90s", ResumeWindow)
+	}
+}
+
+// Client sends app-level heartbeats at Options.Heartbeat when the server
+// advertises Welcome.Heartbeat, and skips them against older servers that do not.
+func TestHeartbeat(t *testing.T) {
+	runCase := func(t *testing.T, advertise bool) int32 {
+		t.Helper()
+		var hbs atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.CloseNow()
+			if _, _, err := ws.Read(r.Context()); err != nil {
+				return
+			}
+			b, _ := json.Marshal(proto.Welcome{T: proto.TWelcome, Room: "7K3QX9MD", PeerID: "alice", Resume: "tok", Heartbeat: advertise})
+			ws.Write(r.Context(), websocket.MessageText, b)
+			for {
+				_, data, err := ws.Read(r.Context())
+				if err != nil {
+					return
+				}
+				var env proto.Envelope
+				if json.Unmarshal(data, &env) == nil && env.T == proto.THeartbeat {
+					hbs.Add(1)
+				}
+			}
+		}))
+		defer ts.Close()
+		c, err := Create(context.Background(), "ws"+strings.TrimPrefix(ts.URL, "http"), proto.Create{Name: "alice"}, Options{
+			Renew:     -1,
+			Heartbeat: 25 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Leave()
+		time.Sleep(120 * time.Millisecond)
+		return hbs.Load()
+	}
+
+	if got := runCase(t, true); got < 2 {
+		t.Fatalf("advertised heartbeat: server received %d hb, want >= 2", got)
+	}
+	if got := runCase(t, false); got != 0 {
+		t.Fatalf("legacy server: received %d hb, want 0", got)
+	}
+}
+
+// Create (plain and fixed) and Join sign an IDProof whenever Options.Identity
+// is set, and the server accepts them as proven seats.
+func TestCreateJoinCarryProof(t *testing.T) {
+	s := server.New(server.Config{
+		HostKey: "host-secret",
+		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	kAlice := identity.Ephemeral()
+	kBob := identity.Ephemeral()
+	kRelay := identity.Ephemeral()
+
+	a, err := Create(context.Background(), wsURL, proto.Create{
+		Password: "correct horse", Name: "alice", IDKey: kAlice.Public(),
+	}, Options{Identity: kAlice, Renew: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Leave()
+	if !s.Rooms().PeerProven(a.Welcome.Room, a.Welcome.PeerID) {
+		t.Fatal("sigclient Create with Identity not accepted as proven")
+	}
+
+	// Join with unnormalized room code still signs the normalized code.
+	rawCode := strings.ToLower(a.Welcome.Room[:4] + "-" + a.Welcome.Room[4:])
+	b, err := Join(context.Background(), wsURL, proto.Join{
+		Room: rawCode, Password: "correct horse", Name: "bob", IDKey: kBob.Public(),
+	}, Options{Identity: kBob, Renew: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Leave()
+	if !s.Rooms().PeerProven(a.Welcome.Room, b.Welcome.PeerID) {
+		t.Fatal("sigclient Join with Identity not accepted as proven")
+	}
+
+	// Join without Identity still works as unproven.
+	c, err := Join(context.Background(), wsURL, proto.Join{
+		Room: a.Welcome.Room, Password: "correct horse", Name: "legacy", IDKey: kAlice.Public(),
+	}, Options{Renew: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Leave()
+	if s.Rooms().PeerProven(a.Welcome.Room, c.Welcome.PeerID) {
+		t.Fatal("sigclient Join without Identity marked proven")
+	}
+
+	// Fixed-room Create (hosted relay) carries a proof over the normalized code.
+	fixed := room.NewCode()
+	r, err := Create(context.Background(), wsURL, proto.Create{
+		Room: strings.ToLower(fixed[:4] + "-" + fixed[4:]), HostKey: "host-secret",
+		Password: "correct horse", Name: "relay", IDKey: kRelay.Public(),
+		Owners: []string{kBob.Public()},
+	}, Options{Identity: kRelay, Renew: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Leave()
+	if !s.Rooms().PeerProven(fixed, r.Welcome.PeerID) {
+		t.Fatal("sigclient CreateFixed with Identity not accepted as proven")
+	}
+}
+
+// A server speaking a newer protocol version than ours is refused as
+// update_required; our own version is fine.
+func TestWelcomeVersion(t *testing.T) {
+	var v atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		if _, _, err := ws.Read(r.Context()); err != nil {
+			return
+		}
+		b, _ := json.Marshal(proto.Welcome{T: proto.TWelcome, V: int(v.Load()), Room: "7K3QX9MD", PeerID: "alice", Resume: "tok"})
+		ws.Write(r.Context(), websocket.MessageText, b)
+		ws.Read(r.Context())
+	}))
+	defer ts.Close()
+	url := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	v.Store(proto.Version + 1)
+	if _, err := Create(context.Background(), url, proto.Create{T: proto.TCreate, Name: "alice"}, Options{Renew: -1}); !IsServerError(err, proto.ErrUpdateRequired) {
+		t.Fatalf("newer protocol: %v, want update_required", err)
+	}
+	v.Store(proto.Version)
+	c, err := Create(context.Background(), url, proto.Create{T: proto.TCreate, Name: "alice"}, Options{Renew: -1})
+	if err != nil {
+		t.Fatalf("same protocol: %v", err)
+	}
+	c.Leave()
 }

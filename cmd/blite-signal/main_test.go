@@ -36,7 +36,7 @@ func TestBlueGreenHooks(t *testing.T) {
 	os.MkdirAll(filepath.Dir(state), 0o700)
 	// Blue's state: one room.
 	blue := server.New(server.Config{StateFile: state, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
-	if _, err := blue.Rooms().Create(context.Background(), "", "alice", "", "", 0, false, nopOut{}); err != nil {
+	if _, err := blue.Rooms().Create(context.Background(), "", "alice", "", false, "", 0, false, nopOut{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := blue.SaveState(); err != nil {
@@ -247,8 +247,10 @@ func TestConfigFromEnv(t *testing.T) {
 		"BLITE_TRUST_PROXY":     "true",
 		"BLITE_TRUSTED_PROXIES": "127.0.0.1, 172.18.0.0/16",
 		"BLITE_FAILOVER_SECRET": "sec",
+		"BLITE_PUBLIC_HOSTS":    " Bellion.App , share.example.com:8443 , ",
 	})
-	if code != 0 || !cfg.TrustProxy || len(cfg.TrustedProxies) != 2 || cfg.FailoverSecret != "sec" {
+	if code != 0 || !cfg.TrustProxy || len(cfg.TrustedProxies) != 2 || cfg.FailoverSecret != "sec" ||
+		len(cfg.PublicHosts) != 2 || cfg.PublicHosts[0] != "bellion.app" || cfg.PublicHosts[1] != "share.example.com:8443" {
 		t.Fatalf("trusted proxy config: code=%d cfg=%+v", code, cfg)
 	}
 }

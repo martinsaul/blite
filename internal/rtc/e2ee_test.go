@@ -157,12 +157,7 @@ func TestResumedMemberGoneRekeys(t *testing.T) {
 	waitMesh(t, "alice and dave exchange E2EE keys", 10*time.Second, func() bool {
 		alice.crypt.mu.Lock()
 		_, aHasKX := alice.crypt.peerKX[daveID]
-		aHasOwner := false
-		for _, o := range alice.crypt.owner {
-			if o == daveID {
-				aHasOwner = true
-			}
-		}
+		aHasOwner := len(alice.crypt.kids[daveID]) > 0
 		alice.crypt.mu.Unlock()
 		return aHasKX && aHasOwner && dave.crypt.ring.Has(alice.crypt.sender().KID)
 	})
@@ -173,8 +168,9 @@ func TestResumedMemberGoneRekeys(t *testing.T) {
 		t.Fatal("expected dave to be relayed-only (not in alice.peers)")
 	}
 
+	aliceID := asig.Welcome.PeerID
 	daveSample := dave.encAudio([]byte{1, 2, 3, 4})
-	if _, ok := alice.decAudio(daveSample); !ok {
+	if _, ok := alice.decAudio(daveID, daveSample); !ok {
 		t.Fatal("alice should decrypt dave's audio before dave leaves")
 	}
 	oldAliceKID := alice.crypt.sender().KID
@@ -197,18 +193,13 @@ func TestResumedMemberGoneRekeys(t *testing.T) {
 		return alice.crypt.sender().KID != oldAliceKID
 	})
 	waitMesh(t, "dave's retired sender key expires", 2*time.Second, func() bool {
-		_, ok := alice.decAudio(daveSample)
+		_, ok := alice.decAudio(daveID, dave.encAudio([]byte{1, 2, 3, 4}))
 		return !ok
 	})
 
 	alice.crypt.mu.Lock()
 	_, stillHasKX := alice.crypt.peerKX[daveID]
-	stillHasOwner := false
-	for _, o := range alice.crypt.owner {
-		if o == daveID {
-			stillHasOwner = true
-		}
-	}
+	stillHasOwner := len(alice.crypt.kids[daveID]) > 0
 	alice.crypt.mu.Unlock()
 	if stillHasKX || stillHasOwner {
 		t.Fatalf("dave's E2EE state kept after resume: peerKX=%v owner=%v", stillHasKX, stillHasOwner)
@@ -221,11 +212,11 @@ func TestResumedMemberGoneRekeys(t *testing.T) {
 	}
 	// Dave never received Alice's rotated sender key, while Carol did.
 	newSample := alice.encAudio([]byte{9, 8, 7})
-	if _, ok := dave.decAudio(newSample); ok {
+	if _, ok := dave.decAudio(aliceID, newSample); ok {
 		t.Fatal("departed dave decrypted frame sealed with alice's post-resume key")
 	}
 	waitMesh(t, "carol receives alice's rotated key", 5*time.Second, func() bool {
-		_, ok := carol.decAudio(alice.encAudio([]byte{9, 8, 7}))
+		_, ok := carol.decAudio(aliceID, alice.encAudio([]byte{9, 8, 7}))
 		return ok
 	})
 }
@@ -352,8 +343,9 @@ func TestResumedChangedIDKeyDropsPeerAndRekeys(t *testing.T) {
 	oldRemote := alice.peers[bobID]
 	alice.mu.Unlock()
 
+	aliceID := asig.Welcome.PeerID
 	bobSample := bob.encAudio([]byte{5, 6, 7, 8})
-	if _, ok := alice.decAudio(bobSample); !ok {
+	if _, ok := alice.decAudio(bobID, bobSample); !ok {
 		t.Fatal("alice should decrypt bob before resume")
 	}
 	oldAliceKID := alice.crypt.sender().KID
@@ -391,10 +383,138 @@ func TestResumedChangedIDKeyDropsPeerAndRekeys(t *testing.T) {
 	if hasKX {
 		t.Fatal("bob's old verified exchange key remained in peerKX")
 	}
-	if _, ok := alice.decAudio(bobSample); ok {
+	if _, ok := alice.decAudio(bobID, bob.encAudio([]byte{5, 6, 7, 9})); ok {
 		t.Fatal("bob's old sender key was not retired immediately on key change")
 	}
-	if _, ok := bob.decAudio(alice.encAudio([]byte{1, 1, 1})); ok {
+	if _, ok := bob.decAudio(aliceID, alice.encAudio([]byte{1, 1, 1})); ok {
 		t.Fatal("bob received alice's rotated sender key despite unverified new identity key")
+	}
+}
+
+// Frames sealed with member A's sender key are rejected when attributed to
+// member B (both audio and video), replayed frames are rejected, and a relay's
+// sender key is accepted on an origin's video tile only when we asked that
+// relay to transcode that origin (never for unsolicited ResizeReply or audio).
+func TestE2EEMisattributionAndReplay(t *testing.T) {
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := server.New(server.Config{Log: quiet})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	ws := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	ctx := context.Background()
+	cm := &proto.ClientMeta{AppVersion: "0.1.0", Build: proto.E2EEBuild}
+
+	ak := identity.Ephemeral()
+	asig, err := sigclient.Create(ctx, ws, proto.Create{Name: "alice", IDKey: ak.Public(), Client: cm, E2EE: true}, sigclient.Options{Renew: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, err := New(asig, Options{Identity: ak, Build: proto.E2EEBuild, Log: quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alice.Close()
+
+	bk := identity.Ephemeral()
+	bsig, err := sigclient.Join(ctx, ws, proto.Join{Room: asig.Welcome.Room, Name: "bob", IDKey: bk.Public(), Client: cm}, sigclient.Options{Renew: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := New(bsig, Options{Identity: bk, Build: proto.E2EEBuild, Log: quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bob.Close()
+	bobID := bsig.Welcome.PeerID
+
+	ck := identity.Ephemeral()
+	csig, err := sigclient.Join(ctx, ws, proto.Join{Room: asig.Welcome.Room, Name: "carol", IDKey: ck.Public(), Client: cm}, sigclient.Options{Renew: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	carol, err := New(csig, Options{Identity: ck, Build: proto.E2EEBuild, Log: quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer carol.Close()
+	carolID := csig.Welcome.PeerID
+
+	waitMesh(t, "alice holds bob and carol sender keys", 10*time.Second, func() bool {
+		return alice.crypt.ring.Has(bob.crypt.sender().KID) && alice.crypt.ring.Has(carol.crypt.sender().KID)
+	})
+
+	// Audio misattribution & replay.
+	bobAudio := bob.encAudio([]byte{1, 2, 3, 4})
+	if _, ok := alice.decAudio(carolID, bobAudio); ok {
+		t.Fatal("alice accepted bob's audio attributed to carol")
+	}
+	if _, ok := alice.decAudio(bobID, bobAudio); !ok {
+		t.Fatal("alice rejected bob's audio attributed to bob")
+	}
+	if _, ok := alice.decAudio(bobID, bobAudio); ok {
+		t.Fatal("alice accepted replayed bob audio")
+	}
+
+	// Video misattribution & replay.
+	plainAU := []byte{0, 0, 0, 1, 0x41, 10, 20, 30, 40}
+	bobVideo := bob.encVideo(plainAU)
+	if _, ok := alice.decVideo(carolID, "", bobVideo); ok {
+		t.Fatal("alice accepted bob's video attributed to carol")
+	}
+	if _, ok := alice.decVideo(bobID, "", bobVideo); !ok {
+		t.Fatal("alice rejected bob's video attributed to bob")
+	}
+	if _, ok := alice.decVideo(bobID, "", bobVideo); ok {
+		t.Fatal("alice accepted replayed bob video")
+	}
+
+	// Relay transcoding authorization: Carol volunteers as relay for Bob -> Alice.
+	if err := carol.Volunteer(true); err != nil {
+		t.Fatal(err)
+	}
+	waitMesh(t, "alice uses carol as provider for bob", 10*time.Second, func() bool {
+		alice.mu.Lock()
+		p := alice.providerLocked(bobID)
+		alice.mu.Unlock()
+		return p == carolID
+	})
+	// Simulate provider report that Carol relays Bob's 1080p stream to Alice.
+	alice.gotSending(carolID, sendingMsg{Origin: bobID, Height: 1080, Top: 1080})
+	if alice.relayTranscodes(bobID, carolID) {
+		t.Fatal("carol authorized to transcode bob before alice requested a resize")
+	}
+	// Unsolicited ResizeReply from Carol must not authorize Carol to sign Bob's video.
+	alice.gotResizeReply(carolID, resizeReplyMsg{Origin: bobID, OK: true, Height: 720})
+	if alice.relayTranscodes(bobID, carolID) {
+		t.Fatal("unsolicited ResizeReply authorized carol to transcode bob")
+	}
+	carolVideo := carol.encVideo(plainAU)
+	if _, ok := alice.decVideo(bobID, "", carolVideo); ok {
+		t.Fatal("alice accepted carol's video on bob's tile without transcode authorization")
+	}
+
+	// Once Alice requests a resize for Bob from Carol, Carol is authorized to
+	// seal transcoded video frames for Bob (never audio).
+	if !alice.DecodeLag(bobID) {
+		t.Fatal("DecodeLag did not request a resize")
+	}
+	if !alice.relayTranscodes(bobID, carolID) {
+		t.Fatal("carol not authorized to transcode bob after alice requested a resize")
+	}
+	if _, ok := alice.decVideo(bobID, carolID, carolVideo); !ok {
+		t.Fatal("alice rejected carol's transcoded video for bob after resize request")
+	}
+	if _, ok := alice.decAudio(bobID, carol.encAudio([]byte{7, 8, 9})); ok {
+		t.Fatal("alice accepted carol's audio on bob's stream during video transcode")
+	}
+	// When Carol grants then later drops the idle transcode, authorization ends.
+	alice.gotResizeReply(carolID, resizeReplyMsg{Origin: bobID, OK: true, Height: 720})
+	if !alice.relayTranscodes(bobID, carolID) {
+		t.Fatal("carol lost transcode authorization on OK ResizeReply")
+	}
+	alice.gotResizeReply(carolID, resizeReplyMsg{Origin: bobID, OK: false})
+	if alice.relayTranscodes(bobID, carolID) {
+		t.Fatal("carol kept transcode authorization after dropping rendition")
 	}
 }

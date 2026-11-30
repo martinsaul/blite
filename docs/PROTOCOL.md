@@ -10,9 +10,18 @@ older clients and servers keep working.
 
 | Client sends | Fields |
 |---|---|
-| `create` | `password` (empty for an open room, else 4-128 chars), `name` (1-64 chars, no `#`), `idKey` (base64 Ed25519 public key, <=128 chars), `client`, `e2ee`, `channel` |
-| `join` | `room` (code, any case, dashes/spaces ignored), `password`, `name`, `idKey`, `client` |
+| `create` | `password` (empty for an open room, else 4-128 chars), `name` (1-64 chars, no `#`), `idKey` (base64 Ed25519 public key, <=128 chars), `idProof`, `idTime`, `client`, `e2ee`, `channel` |
+| `join` | `room` (code, any case, dashes/spaces ignored), `password`, `name`, `idKey`, `idProof`, `idTime`, `client` |
 | `resume` | `room`, `peerId`, `resume` (token from `welcome`) |
+
+- `idProof` and `idTime` (optional): proof of possession of `idKey`. `idTime`
+  is the client's unix time in seconds (accepted within ±5 minutes), and
+  `idProof` is a base64 Ed25519 signature (`identity.Key.Sign` with purpose
+  `blite-seat-v1`) over `host\0type\0room\0idTime\0idKey` (`host` is the
+  lowercased server `host[:port]` with default ports `:80`/`:443` omitted;
+  `room` is the normalized room code, or `""` for a plain `create`). Seats
+  without a valid proof still join normally, but cannot reclaim ownership in
+  the return window or match a hosted room's `owners` list.
 
 - `client` (optional) describes the build: `{platform, appVersion, build,
   buildDate, osVersion}`. The server compares `build` against its minimum

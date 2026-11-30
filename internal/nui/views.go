@@ -18,10 +18,11 @@ import (
 	"blite/internal/session"
 )
 
-// notices are the warning lines above both views: errors, updates, reach.
+// notices are the warning lines above both views: errors, reconnecting, updates, reach.
 type notices struct {
 	box     *fyne.Container
 	err     *widget.Label
+	reconn  *widget.Label
 	update  *fyne.Container
 	updText *widget.Label
 	updBtn  *widget.Button
@@ -29,15 +30,16 @@ type notices struct {
 }
 
 func newNotices(u *UI) *notices {
-	n := &notices{err: label(""), updText: label(""), reach: label("")}
+	n := &notices{err: label(""), reconn: label(""), updText: label(""), reach: label("")}
 	n.err.Importance = widget.DangerImportance
+	n.reconn.Importance = widget.WarningImportance
 	n.reach.Importance = widget.WarningImportance
 	n.updBtn = widget.NewButtonWithIcon(i18n.L("Install and restart"), theme.DownloadIcon(), func() {
 		u.do(func() error { return u.a.InstallUpdate(ctx()) })
 	})
 	n.updBtn.Importance = widget.HighImportance
 	n.update = container.NewBorder(nil, nil, nil, n.updBtn, n.updText)
-	n.box = container.NewVBox(n.err, n.update, n.reach)
+	n.box = container.NewVBox(n.err, n.reconn, n.update, n.reach)
 	return n
 }
 
@@ -51,6 +53,8 @@ func (n *notices) set(u *UI, st app.UIState) {
 	}
 	n.err.SetText(i18n.Msg(st.Error))
 	show(n.err, st.Error != "")
+	n.reconn.SetText(upperFirst(i18n.L("reconnecting")) + "...")
+	show(n.reconn, st.Session == nil && st.Reconnecting)
 	up := st.Update
 	switch {
 	case up != nil && up.Downloading:
@@ -78,7 +82,7 @@ func (n *notices) set(u *UI, st app.UIState) {
 	if st.Reach != nil {
 		n.reach.SetText(i18n.Msg(st.Reach.Text))
 	}
-	show(n.box, n.err.Visible() || n.update.Visible() || n.reach.Visible())
+	show(n.box, n.err.Visible() || n.reconn.Visible() || n.update.Visible() || n.reach.Visible())
 }
 
 // lobbyView: not in a session. Share card, Join card, Discord banner, and

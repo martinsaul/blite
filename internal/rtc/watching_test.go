@@ -394,8 +394,11 @@ func TestCheckWatchingExplicitCapAndNoExtraSDPTraffic(t *testing.T) {
 	}
 	bob, err := New(bobSig, Options{
 		Identity: bobKey,
-		OnVideo:  func(string, []byte) { bobFrames.Add(1) },
-		Log:      quiet,
+		OnVideo: func(string, []byte) bool {
+			bobFrames.Add(1)
+			return true
+		},
+		Log: quiet,
 	})
 	if err != nil {
 		bobSig.Leave()
@@ -577,10 +580,11 @@ func TestDefaultOffAndRelayTopology(t *testing.T) {
 	carol, err := New(carolSig, Options{
 		Identity:   carolKey,
 		DefaultOff: true,
-		OnVideo: func(id string, _ []byte) {
+		OnVideo: func(id string, _ []byte) bool {
 			if id == alice.Me() {
 				carolFrames.Add(1)
 			}
+			return true
 		},
 		OnSending: func(origin string, _, top int, _ bool) {
 			if origin == alice.Me() {
@@ -1023,7 +1027,7 @@ func TestRelayReassertBypassesSentCapOnSharerResume(t *testing.T) {
 	ctx := context.Background()
 	cm := &proto.ClientMeta{AppVersion: "0.2.0", Build: room.DefaultMinRelayBuild}
 
-	joinPeer := func(roomCode, name string, defOff bool, onVideo func(string, []byte)) (*sigclient.Client, *Mesh) {
+	joinPeer := func(roomCode, name string, defOff bool, onVideo func(string, []byte) bool) (*sigclient.Client, *Mesh) {
 		t.Helper()
 		k := identity.Ephemeral()
 		var sig *sigclient.Client
@@ -1054,10 +1058,11 @@ func TestRelayReassertBypassesSentCapOnSharerResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	var bobFrames atomic.Int32
-	_, bob := joinPeer(aliceSig.Welcome.Room, "bob", true, func(id string, _ []byte) {
+	_, bob := joinPeer(aliceSig.Welcome.Room, "bob", true, func(id string, _ []byte) bool {
 		if id == alice.Me() {
 			bobFrames.Add(1)
 		}
+		return true
 	})
 	waitMesh(t, "alice and bob connected to relay and alice capped to off", 20*time.Second, func() bool {
 		rel.mu.Lock()

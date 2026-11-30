@@ -88,18 +88,23 @@ static int blite_push_frame(GstElement *src, GstSample *s, guint64 dur, gint fps
 	return gst_app_src_push_buffer(GST_APP_SRC(src), b) == GST_FLOW_OK; // takes ownership
 }
 
+// The pushes drop the frame when its buffer can't be allocated.
 static int blite_push(GstElement *src, const void *data, gsize len) {
 	GstBuffer *b = gst_buffer_new_allocate(NULL, len, NULL);
+	if (b == NULL) return 0;
 	gst_buffer_fill(b, 0, data, len);
 	return gst_app_src_push_buffer(GST_APP_SRC(src), b) == GST_FLOW_OK; // takes ownership
 }
 
 static int blite_push_dur(GstElement *src, const void *data, gsize len, guint64 dur_ns) {
 	GstBuffer *b = gst_buffer_new_allocate(NULL, len, NULL);
+	if (b == NULL) return 0;
 	gst_buffer_fill(b, 0, data, len);
 	if (dur_ns > 0) GST_BUFFER_DURATION(b) = (GstClockTime)dur_ns;
 	return gst_app_src_push_buffer(GST_APP_SRC(src), b) == GST_FLOW_OK; // takes ownership
 }
+
+static guint64 blite_queued_bytes(GstElement *src) { return gst_app_src_get_current_level_bytes(GST_APP_SRC(src)); }
 
 // Pops the next error/EOS message. Returns 0 none, 1 error, 2 EOS. On an
 // error *src, *msg, *dbg and *domain are set (g_free them) and *code.
@@ -656,13 +661,17 @@ func (e *Element) PushFrame(s *Sample, d time.Duration, fps int) bool {
 	return C.blite_push_frame(e.p, s.s, C.guint64(max(d, 0)), C.gint(fps)) == 1
 }
 
-// Push hands a buffer to an appsrc.
+// Push hands a buffer to an appsrc; false if it was dropped (no memory for
+// it, or the appsrc is flushing).
 func (e *Element) Push(b []byte) bool {
 	if len(b) == 0 {
 		return true
 	}
 	return C.blite_push(e.p, unsafe.Pointer(&b[0]), C.gsize(len(b))) == 1
 }
+
+// QueuedBytes is how much an appsrc holds that downstream hasn't taken yet.
+func (e *Element) QueuedBytes() uint64 { return uint64(C.blite_queued_bytes(e.p)) }
 
 // PushDur hands a buffer with an explicit duration to an appsrc.
 func (e *Element) PushDur(b []byte, d time.Duration) bool {

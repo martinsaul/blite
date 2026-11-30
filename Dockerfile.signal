@@ -1,4 +1,4 @@
-FROM golang:1.26 AS build
+FROM golang:1.26.11 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY third_party ./third_party
@@ -9,5 +9,8 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/blite-signal ./cmd
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/blite-signal /blite-signal
 USER nonroot:nonroot
+# Soft heap limit for a 512 MiB container: the GC works harder near it
+# instead of the kernel killing the server. Override for other limits.
+ENV GOMEMLIMIT=400MiB
 EXPOSE 8080
 ENTRYPOINT ["/blite-signal"]

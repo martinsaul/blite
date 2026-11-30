@@ -1161,6 +1161,7 @@ type Player struct {
 	*Pipeline
 	src     *gst.Element
 	decoded *gst.Counter // frames out of the decoder (nil if unavailable)
+	lag     lagGuard
 	life    sync.RWMutex // Push holds it shared so Stop can't free src mid-push
 	mu      sync.Mutex
 	frames  int
@@ -1180,9 +1181,7 @@ func StartPlayer(view ViewKind) (*Player, error) {
 		sink = "intervideosink channel=" + channel + " sync=false"
 		scale = playerScale()
 	}
-	desc := "appsrc name=in is-live=true format=time do-timestamp=true " +
-		"caps=video/x-h264,stream-format=byte-stream,alignment=au ! " +
-		"h264parse ! decodebin ! identity name=decoded ! " + scale + "queue max-size-buffers=2 leaky=downstream ! " + sink
+	desc := videoIn + " ! h264parse ! decodebin ! identity name=decoded ! " + scale + "queue max-size-buffers=2 leaky=downstream ! " + sink
 	p, err := launch(desc)
 	if err != nil {
 		return nil, err
@@ -1192,7 +1191,7 @@ func StartPlayer(view ViewKind) (*Player, error) {
 		p.Stop()
 		return nil, err
 	}
-	pl := &Player{Pipeline: p, src: src, Channel: channel}
+	pl := &Player{Pipeline: p, src: src, Channel: channel, lag: lagGuard{max: videoLagMax, what: "player"}}
 	if dec, err := p.element("decoded"); err == nil {
 		pl.decoded, _ = dec.CountBuffers()
 	}
@@ -1222,17 +1221,22 @@ func StartPlayer(view ViewKind) (*Player, error) {
 	return pl, nil
 }
 
-// Push hands one Annex-B access unit to the decoder.
-func (pl *Player) Push(au []byte) {
+// Push hands one Annex-B access unit to the decoder. False: it was dropped
+// (the decoder is too far behind), so the frames that follow reference one
+// it never got; push from the next keyframe on.
+func (pl *Player) Push(au []byte) bool {
 	pl.life.RLock()
 	defer pl.life.RUnlock()
 	if pl.stopped() {
-		return
+		return true
+	}
+	if !pl.lag.push(pl.src, au) {
+		return false
 	}
 	pl.mu.Lock()
 	pl.pushed++
 	pl.mu.Unlock()
-	pl.src.Push(au)
+	return true
 }
 
 // Progress returns the access units pushed so far and the frames the

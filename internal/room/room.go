@@ -38,6 +38,9 @@ var (
 	// ErrServerBusy: all password-hashing slots stayed busy until the timeout
 	// or caller context expired. Sent as rate_limited so clients ask to retry.
 	ErrServerBusy = errors.New(proto.ErrRateLimited)
+	// ErrPeerBusy: the receiver of a relayed message is behind, or the
+	// sender has sent it too much; the message was dropped.
+	ErrPeerBusy = errors.New(proto.ErrRateLimited)
 )
 
 // Outbox receives messages for one peer. The server implements it per connection.
@@ -52,6 +55,12 @@ type closer interface {
 	CloseSoon()
 }
 
+// relayOutbox is an Outbox that takes messages from other members without
+// being closed when it falls behind: it drops them instead.
+type relayOutbox interface {
+	SendFrom(from string, msg any) bool
+}
+
 // replaceable is an Outbox that can close once the messages already queued
 // on it are out (a resume moved its peer to another connection).
 type replaceable interface {
@@ -63,6 +72,7 @@ type Peer struct {
 	ID      string
 	Name    string
 	IDKey   string
+	proven  bool   // proved possession of IDKey on create/join
 	Ver     string // client build label
 	Build   int    // client build number (0 = unknown)
 	caps    proto.Caps
@@ -126,7 +136,7 @@ func (r *Room) online(id string) bool {
 func (r *Room) wantOwner() string {
 	firstAllowed := ""
 	for _, id := range r.order {
-		if id != r.host && r.online(id) && r.allowed[r.peers[id].IDKey] {
+		if p := r.peers[id]; id != r.host && r.online(id) && p.proven && r.allowed[p.IDKey] {
 			firstAllowed = id
 			break
 		}
@@ -195,10 +205,10 @@ func (m *Manager) holding(r *Room) bool {
 }
 
 // reclaimLocked gives a held room back to peerID if it is the away owner's
-// identity rejoining. Call before electLocked.
+// proven identity rejoining. Call before electLocked.
 func (m *Manager) reclaimLocked(r *Room, peerID string) {
 	p := r.peers[peerID]
-	if p == nil || p.IDKey == "" || !m.holding(r) || r.hold.idKey != p.IDKey {
+	if p == nil || !p.proven || p.IDKey == "" || !m.holding(r) || r.hold.idKey != p.IDKey {
 		return
 	}
 	r.hold = nil
@@ -284,7 +294,7 @@ type Seat struct {
 
 // Create makes a room with the caller as its first peer. Hashing happens
 // outside the lock.
-func (m *Manager) Create(ctx context.Context, password, name, idKey, ver string, build int, e2ee bool, out Outbox) (Seat, error) {
+func (m *Manager) Create(ctx context.Context, password, name, idKey string, proven bool, ver string, build int, e2ee bool, out Outbox) (Seat, error) {
 	if e2ee && build < proto.E2EEBuild {
 		return Seat{}, ErrBadRequest
 	}
@@ -307,7 +317,7 @@ func (m *Manager) Create(ctx context.Context, password, name, idKey, ver string,
 	}
 	r := &Room{Code: code, pw: pw, peers: map[string]*Peer{}, e2ee: e2ee, ephemeral: strings.HasPrefix(name, CanaryPrefix)}
 	m.rooms[code] = r
-	seat := m.seatLocked(r, name, idKey, ver, build, out)
+	seat := m.seatLocked(r, name, idKey, proven, ver, build, out)
 	m.electLocked(r, seat.PeerID)
 	seat.Owner = r.owner
 	seat.Plan = r.planFor(r.peers[seat.PeerID])
@@ -318,7 +328,7 @@ func (m *Manager) Create(ctx context.Context, password, name, idKey, ver string,
 // already exists, it joins it instead, password and all. Either way the
 // caller is the room's host; owners are the identity keys that take
 // ownership from it.
-func (m *Manager) CreateFixed(ctx context.Context, code, password, name, idKey, ver string, build int, e2ee bool, owners []string, out Outbox) (Seat, error) {
+func (m *Manager) CreateFixed(ctx context.Context, code, password, name, idKey string, proven bool, ver string, build int, e2ee bool, owners []string, out Outbox) (Seat, error) {
 	if e2ee && build < proto.E2EEBuild {
 		return Seat{}, ErrBadRequest
 	}
@@ -332,7 +342,7 @@ func (m *Manager) CreateFixed(ctx context.Context, code, password, name, idKey, 
 		}
 	}
 	joinExisting := func() (Seat, error) {
-		seat, err := m.Join(ctx, code, password, name, idKey, ver, build, out)
+		seat, err := m.Join(ctx, code, password, name, idKey, proven, ver, build, out)
 		if err != nil {
 			return seat, err
 		}
@@ -366,7 +376,7 @@ func (m *Manager) CreateFixed(ctx context.Context, code, password, name, idKey, 
 	defer m.mu.Unlock()
 	r := &Room{Code: code, pw: pw, peers: map[string]*Peer{}, allowed: allowed, e2ee: e2ee}
 	m.rooms[code] = r
-	seat := m.seatLocked(r, name, idKey, ver, build, out)
+	seat := m.seatLocked(r, name, idKey, proven, ver, build, out)
 	r.host = seat.PeerID
 	m.electLocked(r, seat.PeerID)
 	seat.Owner = r.owner
@@ -376,7 +386,14 @@ func (m *Manager) CreateFixed(ctx context.Context, code, password, name, idKey, 
 
 // Join adds the caller to an existing room. It returns ErrBadPassword or ErrNoRoom
 // without revealing which rooms exist beyond what the code itself implies.
-func (m *Manager) Join(ctx context.Context, code, password, name, idKey, ver string, build int, out Outbox) (Seat, error) {
+func (m *Manager) Join(ctx context.Context, code, password, name, idKey string, proven bool, ver string, build int, out Outbox) (Seat, error) {
+	return m.JoinReplacing(ctx, code, password, name, idKey, proven, ver, build, nil, out)
+}
+
+// JoinReplacing is Join that first removes replaces (if it names a peer in the
+// same room whose resume token matches) before seating the new peer. A wrong
+// or unknown token is ignored silently.
+func (m *Manager) JoinReplacing(ctx context.Context, code, password, name, idKey string, proven bool, ver string, build int, replaces *proto.ReplaceSeat, out Outbox) (Seat, error) {
 	if !validName(name) || !validIDKey(idKey) || !validVer(ver) || len(password) > MaxPasswordLen {
 		return Seat{}, ErrBadRequest
 	}
@@ -405,17 +422,53 @@ func (m *Manager) Join(ctx context.Context, code, password, name, idKey, ver str
 	if idKey != "" && r.banned[idKey] {
 		return Seat{}, ErrBanned
 	}
-	if m.MaxPeers > 0 && len(r.peers) >= m.MaxPeers {
+	var replacing *Peer
+	if replaces != nil && replaces.PeerID != "" && replaces.Token != "" {
+		if old := r.peers[replaces.PeerID]; old != nil {
+			h := hashToken(replaces.Token)
+			if subtle.ConstantTimeCompare(h[:], old.resume[:]) == 1 {
+				replacing = old
+			}
+		}
+	}
+	peersAfter := len(r.peers)
+	if replacing != nil {
+		peersAfter--
+	}
+	if m.MaxPeers > 0 && peersAfter >= m.MaxPeers {
 		return Seat{}, ErrRoomFull
 	}
-	if len(r.relayQ) > 0 && build < m.MinRelayBuild || r.e2ee && build < proto.E2EEBuild {
+	relayActive := len(r.relayQ) > 0 && !(replacing != nil && len(r.relayQ) == 1 && r.relayQ[0] == replacing.ID)
+	if relayActive && build < m.MinRelayBuild || r.e2ee && build < proto.E2EEBuild {
 		return Seat{}, ErrUpdateRequired
 	}
-	seat := m.seatLocked(r, name, idKey, ver, build, out)
+	var keepOwner bool
+	if replacing != nil {
+		if old, ok := replacing.out.(replaceable); ok && replacing.out != out {
+			old.CloseWhenSent()
+		}
+		keepOwner = replacing.ID == r.owner && replacing.ID != r.host && (r.hold == nil || m.holding(r))
+		if keepOwner {
+			// Hold ownership across removeLocked so another member isn't
+			// briefly elected before the new seat takes over.
+			r.hold = &ownerHold{idKey: replacing.ID, until: m.now().Add(OwnerReturnWindow)}
+		}
+		eph := r.ephemeral
+		r.ephemeral = false
+		m.removeLocked(r, replacing.ID)
+		r.ephemeral = eph
+	}
+	seat := m.seatLocked(r, name, idKey, proven, ver, build, out)
 	r.emptyAt = time.Time{}
 	joined := proto.PeerJoined{T: proto.TPeerJoined, Peer: proto.Peer{PeerID: seat.PeerID, Name: name, IDKey: idKey, Client: ver, Build: build}}
 	m.broadcastLocked(r, seat.PeerID, joined)
-	m.reclaimLocked(r, seat.PeerID)
+	if keepOwner {
+		r.hold = nil
+		r.owner = seat.PeerID
+		m.broadcastLocked(r, seat.PeerID, proto.Owner{T: proto.TOwner, PeerID: seat.PeerID})
+	} else {
+		m.reclaimLocked(r, seat.PeerID)
+	}
 	m.electLocked(r, seat.PeerID)
 	m.announceLocked(r, seat.PeerID, false)
 	seat.Owner = r.owner
@@ -456,15 +509,28 @@ func (m *Manager) ProbeContext(ctx context.Context, code, password string) (bool
 	return same, nil
 }
 
-func (m *Manager) seatLocked(r *Room, name, idKey, ver string, build int, out Outbox) Seat {
+func (m *Manager) seatLocked(r *Room, name, idKey string, proven bool, ver string, build int, out Outbox) Seat {
 	token := randToken(24)
-	p := &Peer{ID: randToken(9), Name: name, IDKey: idKey, Ver: ver, Build: build, resume: hashToken(token), out: out}
+	p := &Peer{ID: randToken(9), Name: name, IDKey: idKey, proven: proven && idKey != "", Ver: ver, Build: build, resume: hashToken(token), out: out}
 	others := m.othersLocked(r, "")
 	r.restored = false
 	r.peers[p.ID] = p
 	r.order = append(r.order, p.ID)
 	q, paused, waiting := r.topology()
 	return Seat{Room: r.Code, PeerID: p.ID, Resume: token, Others: others, RelayQueue: q, RelayPaused: paused, RelayWaiting: waiting, E2EE: r.e2ee}
+}
+
+// PeerProven reports whether peerID proved possession of its identity key on
+// create or join.
+func (m *Manager) PeerProven(code, peerID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if r := m.rooms[code]; r != nil {
+		if p := r.peers[peerID]; p != nil {
+			return p.proven
+		}
+	}
+	return false
 }
 
 // topology is the relay queue members are told: the queue itself, or, while
@@ -554,19 +620,30 @@ func (m *Manager) unqueueLocked(r *Room, peerID string) {
 }
 
 // Relay delivers msg to peer `to` in the same room as `from`. Peers in other
-// rooms are unreachable by construction.
-func (m *Manager) Relay(code, from, to string, msg any) bool {
+// rooms are unreachable by construction. It returns ErrNoPeer if there is no
+// such peer, and ErrPeerBusy if the message was dropped because the receiver
+// is behind or from has sent it too much.
+func (m *Manager) Relay(code, from, to string, msg any) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := m.rooms[code]
 	if r == nil || r.peers[from] == nil {
-		return false
+		return ErrNoPeer
 	}
 	p := r.peers[to]
 	if p == nil || p.out == nil {
-		return false
+		return ErrNoPeer
 	}
-	return p.out.Send(msg)
+	if ro, ok := p.out.(relayOutbox); ok {
+		if !ro.SendFrom(from, msg) {
+			return ErrPeerBusy
+		}
+		return nil
+	}
+	if !p.out.Send(msg) {
+		return ErrNoPeer
+	}
+	return nil
 }
 
 // Leave removes a peer now and deletes the room if it was the last one.

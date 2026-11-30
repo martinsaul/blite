@@ -20,6 +20,8 @@ type fake struct {
 	watched   []string
 	autoWatch []bool
 	peerQual  string
+	kicks     []string
+	kickErr   error
 }
 
 func (f *fake) State() any                                 { return map[string]int{"created": f.created} }
@@ -111,19 +113,26 @@ func TestTokenCookieFlow(t *testing.T) {
 	_ = url.Values{}
 }
 
-func (f *fake) AudioOptions() any                                    { return nil }
-func (f *fake) SetAudio(string, []string) error                      { return nil }
-func (f *fake) SetOutput(string) error                               { return nil }
-func (f *fake) CheckUpdate(context.Context) error                    { return nil }
-func (f *fake) InstallUpdate(context.Context) error                  { return nil }
-func (f *fake) DismissUpdateResult()                                 {}
-func (f *fake) SetAutostart(bool) error                              { return nil }
-func (f *fake) Sources() any                                         { return nil }
-func (f *fake) SetPeer(_ string, q string, _ float64, _ bool) error  { f.peerQual = q; return nil }
-func (f *fake) Volunteer(bool) error                                 { return nil }
-func (f *fake) Transfer(string) error                                { return nil }
-func (f *fake) SetName(string) error                                 { return nil }
-func (f *fake) Kick(string, bool) error                              { return nil }
+func (f *fake) AudioOptions() any                                   { return nil }
+func (f *fake) SetAudio(string, []string) error                     { return nil }
+func (f *fake) SetOutput(string) error                              { return nil }
+func (f *fake) CheckUpdate(context.Context) error                   { return nil }
+func (f *fake) InstallUpdate(context.Context) error                 { return nil }
+func (f *fake) DismissUpdateResult()                                {}
+func (f *fake) SetAutostart(bool) error                             { return nil }
+func (f *fake) Sources() any                                        { return nil }
+func (f *fake) SetPeer(_ string, q string, _ float64, _ bool) error { f.peerQual = q; return nil }
+func (f *fake) Volunteer(bool) error                                { return nil }
+func (f *fake) Transfer(string) error                               { return nil }
+func (f *fake) SetName(string) error                                { return nil }
+func (f *fake) Kick(id string, ban bool) error {
+	tag := id
+	if ban {
+		tag += ":ban"
+	}
+	f.kicks = append(f.kicks, tag)
+	return f.kickErr
+}
 func (f *fake) SetResolution(string) error                           { return nil }
 func (f *fake) SetMode(string) error                                 { return nil }
 func (f *fake) SetRoomSecurity(bool, string, bool) error             { return nil }
@@ -274,4 +283,39 @@ func TestHandlerPanicLoggedViaSlog(t *testing.T) {
 
 func (f *fake) SetShareOptions(int, string, int, bool, bool, int) error {
 	return nil
+}
+
+func TestKickEndpointAndWebUI(t *testing.T) {
+	s, be, base := start(t)
+	c := noRedirect()
+	r := do(t, c, "GET", s.URL(), nil)
+	ck := r.Cookies()[0]
+
+	postKick := func(body string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest("POST", base+"/api/kick", strings.NewReader(body))
+		req.Header.Set("Cookie", ck.Name+"="+ck.Value)
+		req.Header.Set("X-Blite", "1")
+		res, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+
+	if code, _ := postKick(`{"id":"p1","ban":false}`); code != 200 {
+		t.Fatalf("kick 1 = %d", code)
+	}
+	if code, _ := postKick(`{"id":"p1","ban":false}`); code != 200 {
+		t.Fatalf("kick 2 = %d", code)
+	}
+	be.kickErr = io.ErrUnexpectedEOF
+	if code, body := postKick(`{"id":"p1","ban":true}`); code != 400 || !strings.Contains(body, "unexpected EOF") {
+		t.Fatalf("failed kick = %d %q", code, body)
+	}
+	if len(be.kicks) != 3 || be.kicks[0] != "p1" || be.kicks[1] != "p1" || be.kicks[2] != "p1:ban" {
+		t.Fatalf("kicks = %v", be.kicks)
+	}
 }

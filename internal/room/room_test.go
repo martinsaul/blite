@@ -50,30 +50,30 @@ func TestCodeRoundTrip(t *testing.T) {
 
 func TestCreateJoinErrors(t *testing.T) {
 	m := NewManager(time.Minute)
-	if _, err := m.Create(bg, "abc", "a", "", "", 0, false, &box{}); err != ErrBadRequest {
+	if _, err := m.Create(bg, "abc", "a", "", false, "", 0, false, &box{}); err != ErrBadRequest {
 		t.Fatalf("short password: %v", err)
 	}
-	if _, err := m.Create(bg, pw, "", "", "", 0, false, &box{}); err != ErrBadRequest {
+	if _, err := m.Create(bg, pw, "", "", false, "", 0, false, &box{}); err != ErrBadRequest {
 		t.Fatalf("empty name: %v", err)
 	}
-	s, err := m.Create(bg, pw, "alice", "k1", "", 0, false, &box{})
+	s, err := m.Create(bg, pw, "alice", "k1", true, "", 0, false, &box{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Join(bg, "ZZZZZZZZ", pw, "bob", "", "", 0, &box{}); err != ErrNoRoom {
+	if _, err := m.Join(bg, "ZZZZZZZZ", pw, "bob", "", false, "", 0, &box{}); err != ErrNoRoom {
 		t.Fatalf("no room: %v", err)
 	}
-	if _, err := m.Join(bg, s.Room, "wrong password", "bob", "", "", 0, &box{}); err != ErrBadPassword {
+	if _, err := m.Join(bg, s.Room, "wrong password", "bob", "", false, "", 0, &box{}); err != ErrBadPassword {
 		t.Fatalf("bad password: %v", err)
 	}
 	// No cap by default; the operator's cap counts everyone.
 	for i := 1; i < 12; i++ {
-		if _, err := m.Join(bg, s.Room, pw, "p", "", "", 0, &box{}); err != nil {
+		if _, err := m.Join(bg, s.Room, pw, "p", "", false, "", 0, &box{}); err != nil {
 			t.Fatalf("join %d: %v", i, err)
 		}
 	}
 	m.MaxPeers = 12
-	if _, err := m.Join(bg, s.Room, pw, "thirteenth", "", "", 0, &box{}); err != ErrRoomFull {
+	if _, err := m.Join(bg, s.Room, pw, "thirteenth", "", false, "", 0, &box{}); err != ErrRoomFull {
 		t.Fatalf("full: %v", err)
 	}
 }
@@ -96,10 +96,10 @@ func TestRelayPausesInBigRooms(t *testing.T) {
 	m := NewManager(time.Minute)
 	m.MinRelayBuild = 0
 	a := &box{}
-	sa, _ := m.Create(bg, pw, "alice", "ka", "", 0, false, a)
+	sa, _ := m.Create(bg, pw, "alice", "ka", true, "", 0, false, a)
 	var last Seat
 	for i := 1; i < proto.RelayMaxPeers; i++ {
-		last, _ = m.Join(bg, sa.Room, pw, "p", "", "", 0, &box{})
+		last, _ = m.Join(bg, sa.Room, pw, "p", "", false, "", 0, &box{})
 	}
 	if err := m.Volunteer(sa.Room, sa.PeerID, true); err != nil {
 		t.Fatal(err)
@@ -107,7 +107,7 @@ func TestRelayPausesInBigRooms(t *testing.T) {
 	if tp, _ := lastTopology(a); tp.Relay() != sa.PeerID || tp.Paused {
 		t.Fatalf("relay at %d members: %+v", proto.RelayMaxPeers, tp)
 	}
-	big, err := m.Join(bg, sa.Room, pw, "sixth", "", "", 0, &box{})
+	big, err := m.Join(bg, sa.Room, pw, "sixth", "", false, "", 0, &box{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,8 +126,8 @@ func TestRelayPausesInBigRooms(t *testing.T) {
 func TestJoinAnnouncesAndListsPeers(t *testing.T) {
 	m := NewManager(time.Minute)
 	a := &box{}
-	sa, _ := m.Create(bg, pw, "alice", "ka", "", 0, false, a)
-	sb, err := m.Join(bg, sa.Room, pw, "bob", "kb", "", 0, &box{})
+	sa, _ := m.Create(bg, pw, "alice", "ka", true, "", 0, false, a)
+	sb, err := m.Join(bg, sa.Room, pw, "bob", "kb", true, "", 0, &box{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,16 +146,16 @@ func TestJoinAnnouncesAndListsPeers(t *testing.T) {
 func TestRelayIsolation(t *testing.T) {
 	m := NewManager(time.Minute)
 	a, b, x := &box{}, &box{}, &box{}
-	sa, _ := m.Create(bg, pw, "alice", "", "", 0, false, a)
-	sb, _ := m.Join(bg, sa.Room, pw, "bob", "", "", 0, b)
-	sx, _ := m.Create(bg, pw, "mallory", "", "", 0, false, x)
+	sa, _ := m.Create(bg, pw, "alice", "", false, "", 0, false, a)
+	sb, _ := m.Join(bg, sa.Room, pw, "bob", "", false, "", 0, b)
+	sx, _ := m.Create(bg, pw, "mallory", "", false, "", 0, false, x)
 
-	if !m.Relay(sa.Room, sa.PeerID, sb.PeerID, "hi") {
+	if m.Relay(sa.Room, sa.PeerID, sb.PeerID, "hi") != nil {
 		t.Fatal("same-room relay failed")
 	}
 	// Mallory, in another room, names bob's peer ID: must not reach him,
 	// whether she claims her own room or bob's.
-	if m.Relay(sx.Room, sx.PeerID, sb.PeerID, "evil") || m.Relay(sa.Room, sx.PeerID, sb.PeerID, "evil") {
+	if m.Relay(sx.Room, sx.PeerID, sb.PeerID, "evil") != ErrNoPeer || m.Relay(sa.Room, sx.PeerID, sb.PeerID, "evil") != ErrNoPeer {
 		t.Fatal("cross-room relay succeeded")
 	}
 	for _, msg := range b.all() {
@@ -165,19 +165,58 @@ func TestRelayIsolation(t *testing.T) {
 	}
 }
 
+// busyBox takes relayed messages only while open, and records who sent them.
+type busyBox struct {
+	box
+	open  bool
+	froms []string
+}
+
+func (b *busyBox) SendFrom(from string, m any) bool {
+	if !b.open {
+		return false
+	}
+	b.froms = append(b.froms, from)
+	return b.Send(m)
+}
+
+func TestRelayToBusyPeer(t *testing.T) {
+	m := NewManager(time.Minute)
+	a, b := &box{}, &busyBox{}
+	sa, _ := m.Create(bg, pw, "alice", "", false, "", 0, false, a)
+	sb, _ := m.Join(bg, sa.Room, pw, "bob", "", false, "", 0, b)
+	before := len(b.all())
+
+	// A receiver that refuses a member's message: dropped, and the sender
+	// hears ErrPeerBusy, never ErrNoPeer.
+	if err := m.Relay(sa.Room, sa.PeerID, sb.PeerID, "hi"); err != ErrPeerBusy {
+		t.Fatalf("relay to busy peer: %v", err)
+	}
+	if len(b.all()) != before {
+		t.Fatal("dropped message was delivered")
+	}
+	b.open = true
+	if err := m.Relay(sa.Room, sa.PeerID, sb.PeerID, "hi"); err != nil {
+		t.Fatalf("relay to open peer: %v", err)
+	}
+	if len(b.froms) != 1 || b.froms[0] != sa.PeerID {
+		t.Fatalf("relayed from %v, want alice", b.froms)
+	}
+}
+
 func TestEmptyRoomGrace(t *testing.T) {
 	m := NewManager(time.Minute)
 	now := time.Unix(1_000_000, 0)
 	m.now = func() time.Time { return now }
-	sa, _ := m.Create(bg, pw, "alice", "", "", 0, false, &box{})
-	sb, _ := m.Join(bg, sa.Room, pw, "bob", "", "", 0, &box{})
+	sa, _ := m.Create(bg, pw, "alice", "", false, "", 0, false, &box{})
+	sb, _ := m.Join(bg, sa.Room, pw, "bob", "", false, "", 0, &box{})
 	m.Leave(sa.Room, sa.PeerID)
 	m.Leave(sb.Room, sb.PeerID)
 
 	// Empty but inside the grace period: the link still works.
 	now = now.Add(DefaultEmptyGrace - time.Second)
 	m.Sweep()
-	sc, err := m.Join(bg, sa.Room, pw, "carol", "", "", 0, &box{})
+	sc, err := m.Join(bg, sa.Room, pw, "carol", "", false, "", 0, &box{})
 	if err != nil {
 		t.Fatalf("join inside empty grace: %v", err)
 	}
@@ -193,7 +232,7 @@ func TestEmptyRoomGrace(t *testing.T) {
 	if m.Count() != 0 {
 		t.Fatal("room survived its empty grace period")
 	}
-	if _, err := m.Join(bg, sa.Room, pw, "dave", "", "", 0, &box{}); err != ErrNoRoom {
+	if _, err := m.Join(bg, sa.Room, pw, "dave", "", false, "", 0, &box{}); err != ErrNoRoom {
 		t.Fatalf("join ended room: %v", err)
 	}
 }
@@ -204,8 +243,8 @@ func TestResumeAndSweep(t *testing.T) {
 	m.now = func() time.Time { return now }
 
 	a1, b := &box{}, &box{}
-	sa, _ := m.Create(bg, pw, "alice", "", "", 0, false, a1)
-	sb, _ := m.Join(bg, sa.Room, pw, "bob", "", "", 0, b)
+	sa, _ := m.Create(bg, pw, "alice", "", false, "", 0, false, a1)
+	sb, _ := m.Join(bg, sa.Room, pw, "bob", "", false, "", 0, b)
 
 	m.Disconnected(sa.Room, sa.PeerID, a1)
 	if _, err := m.Resume(sa.Room, sa.PeerID, "wrong", &box{}); err != ErrResumeFailed {
@@ -218,7 +257,7 @@ func TestResumeAndSweep(t *testing.T) {
 	}
 	// The old socket closing late must not detach the resumed one.
 	m.Disconnected(sa.Room, sa.PeerID, a1)
-	if !m.Relay(sb.Room, sb.PeerID, sa.PeerID, "after") {
+	if m.Relay(sb.Room, sb.PeerID, sa.PeerID, "after") != nil {
 		t.Fatal("resumed peer unreachable after stale disconnect")
 	}
 
@@ -254,9 +293,9 @@ func TestRelayQueue(t *testing.T) {
 	m := NewManager(time.Minute)
 	b := DefaultMinRelayBuild
 	a, bb, c := &box{}, &box{}, &box{}
-	sa, _ := m.Create(bg, pw, "alice", "", "", b, false, a)
-	sb, _ := m.Join(bg, sa.Room, pw, "bob", "", "", b, bb)
-	sc, _ := m.Join(bg, sa.Room, pw, "carol", "", "", b, c)
+	sa, _ := m.Create(bg, pw, "alice", "", false, "", b, false, a)
+	sb, _ := m.Join(bg, sa.Room, pw, "bob", "", false, "", b, bb)
+	sc, _ := m.Join(bg, sa.Room, pw, "carol", "", false, "", b, c)
 
 	if err := m.Volunteer(sa.Room, sb.PeerID, true); err != nil {
 		t.Fatal(err)
@@ -269,7 +308,7 @@ func TestRelayQueue(t *testing.T) {
 	}
 
 	// A late joiner learns the queue from its seat.
-	sd, err := m.Join(bg, sa.Room, pw, "dave", "", "", b, &box{})
+	sd, err := m.Join(bg, sa.Room, pw, "dave", "", false, "", b, &box{})
 	if err != nil || !slices.Equal(sd.RelayQueue, []string{sb.PeerID, sc.PeerID}) {
 		t.Fatalf("dave: %v %v", err, sd.RelayQueue)
 	}
@@ -293,8 +332,8 @@ func TestRelayQueue(t *testing.T) {
 func TestRelayBuildGate(t *testing.T) {
 	m := NewManager(time.Minute)
 	b := DefaultMinRelayBuild
-	sa, _ := m.Create(bg, pw, "alice", "", "", b, false, &box{})
-	sOld, _ := m.Join(bg, sa.Room, pw, "old", "", "", b-1, &box{})
+	sa, _ := m.Create(bg, pw, "alice", "", false, "", b, false, &box{})
+	sOld, _ := m.Join(bg, sa.Room, pw, "old", "", false, "", b-1, &box{})
 	if err := m.Volunteer(sa.Room, sa.PeerID, true); err != ErrRelayUnsupported {
 		t.Fatalf("volunteer with an old member: %v", err)
 	}
@@ -302,47 +341,47 @@ func TestRelayBuildGate(t *testing.T) {
 	if err := m.Volunteer(sa.Room, sa.PeerID, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Join(bg, sa.Room, pw, "old", "", "", b-1, &box{}); err != ErrUpdateRequired {
+	if _, err := m.Join(bg, sa.Room, pw, "old", "", false, "", b-1, &box{}); err != ErrUpdateRequired {
 		t.Fatalf("old join during relay: %v", err)
 	}
 	m.Volunteer(sa.Room, sa.PeerID, false)
-	if _, err := m.Join(bg, sa.Room, pw, "old", "", "", b-1, &box{}); err != nil {
+	if _, err := m.Join(bg, sa.Room, pw, "old", "", false, "", b-1, &box{}); err != nil {
 		t.Fatalf("old join in mesh: %v", err)
 	}
 }
 
 func TestE2EERoomRefusesOldBuilds(t *testing.T) {
 	m := NewManager(time.Minute)
-	if _, err := m.Create(bg, pw, "old", "k0", "", proto.E2EEBuild-1, true, &box{}); err != ErrBadRequest {
+	if _, err := m.Create(bg, pw, "old", "k0", true, "", proto.E2EEBuild-1, true, &box{}); err != ErrBadRequest {
 		t.Fatalf("old build created an encrypted room: %v", err)
 	}
-	a, err := m.Create(bg, pw, "alice", "ka", "", proto.E2EEBuild, true, &box{})
+	a, err := m.Create(bg, pw, "alice", "ka", true, "", proto.E2EEBuild, true, &box{})
 	if err != nil || !a.E2EE {
 		t.Fatalf("create: %+v %v", a, err)
 	}
-	if _, err := m.Join(bg, a.Room, pw, "bob", "kb", "", proto.E2EEBuild-1, &box{}); err != ErrUpdateRequired {
+	if _, err := m.Join(bg, a.Room, pw, "bob", "kb", true, "", proto.E2EEBuild-1, &box{}); err != ErrUpdateRequired {
 		t.Fatalf("old build joined: %v", err)
 	}
-	b, err := m.Join(bg, a.Room, pw, "carol", "kc", "", proto.E2EEBuild, &box{})
+	b, err := m.Join(bg, a.Room, pw, "carol", "kc", true, "", proto.E2EEBuild, &box{})
 	if err != nil || !b.E2EE {
 		t.Fatalf("join: %+v %v", b, err)
 	}
 	// Rooms without encryption still take old builds.
-	c, _ := m.Create(bg, pw, "dave", "kd", "", proto.E2EEBuild, false, &box{})
-	if _, err := m.Join(bg, c.Room, pw, "erin", "ke", "", 30, &box{}); err != nil {
+	c, _ := m.Create(bg, pw, "dave", "kd", true, "", proto.E2EEBuild, false, &box{})
+	if _, err := m.Join(bg, c.Room, pw, "erin", "ke", true, "", 30, &box{}); err != nil {
 		t.Fatalf("old build refused from a plain room: %v", err)
 	}
 }
 
 func TestOpenRoom(t *testing.T) {
 	m := NewManager(time.Minute)
-	s, err := m.Create(bg, "", "alice", "k1", "", 0, false, &box{})
+	s, err := m.Create(bg, "", "alice", "k1", true, "", 0, false, &box{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// No password, or any password an older client sends, gets in.
 	for _, p := range []string{"", "whatever"} {
-		if _, err := m.Join(bg, s.Room, p, "bob", "", "", 0, &box{}); err != nil {
+		if _, err := m.Join(bg, s.Room, p, "bob", "", false, "", 0, &box{}); err != nil {
 			t.Fatalf("join with %q: %v", p, err)
 		}
 	}
@@ -353,7 +392,7 @@ func TestChannelTie(t *testing.T) {
 	if _, ok := m.Channel("123456789"); ok {
 		t.Fatal("no room yet")
 	}
-	s, _ := m.Create(bg, "", "alice", "k1", "", 0, false, &box{})
+	s, _ := m.Create(bg, "", "alice", "k1", true, "", 0, false, &box{})
 	if err := m.TieChannel(s.Room, "123456789"); err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +400,7 @@ func TestChannelTie(t *testing.T) {
 	if !ok || cr.Room != s.Room || !cr.Open || cr.People != 1 {
 		t.Fatalf("Channel = %+v %v", cr, ok)
 	}
-	s2, _ := m.Create(bg, pw, "bob", "k2", "", 0, false, &box{})
+	s2, _ := m.Create(bg, pw, "bob", "k2", true, "", 0, false, &box{})
 	if err := m.TieChannel(s2.Room, "123456789"); err != ErrChannelBusy {
 		t.Fatalf("second tie: %v", err)
 	}
@@ -382,7 +421,7 @@ func (b *replBox) CloseWhenSent() { b.closed++ }
 func TestResumeClosesReplaced(t *testing.T) {
 	m := NewManager(time.Minute)
 	old := &replBox{}
-	a, _ := m.Create(bg, "", "alice", "", "", 0, false, old)
+	a, _ := m.Create(bg, "", "alice", "", false, "", 0, false, old)
 	if _, err := m.Resume(a.Room, a.PeerID, a.Resume, old); err != nil || old.closed != 0 {
 		t.Fatalf("same connection: err %v, closed %d", err, old.closed)
 	}
@@ -397,8 +436,8 @@ func TestProbe(t *testing.T) {
 	m.now = func() time.Time { return now }
 
 	a := &box{}
-	sa, _ := m.Create(bg, pw, "alice", "ka", "", 0, false, a)
-	so, _ := m.Create(bg, "", "open", "ko", "", 0, false, &box{})
+	sa, _ := m.Create(bg, pw, "alice", "ka", true, "", 0, false, a)
+	so, _ := m.Create(bg, "", "open", "ko", true, "", 0, false, &box{})
 
 	if !m.Probe(sa.Room, pw) {
 		t.Fatal("probe with right password failed")
@@ -436,29 +475,29 @@ func TestMaxRooms(t *testing.T) {
 	m.MaxRooms = 2
 	var seats []Seat
 	for i := range 2 {
-		s, err := m.Create(bg, pw, "alice", "", "", 0, false, &box{})
+		s, err := m.Create(bg, pw, "alice", "", false, "", 0, false, &box{})
 		if err != nil {
 			t.Fatalf("create %d: %v", i, err)
 		}
 		seats = append(seats, s)
 	}
-	if _, err := m.Create(bg, pw, "carol", "", "", 0, false, &box{}); err != ErrServerFull {
+	if _, err := m.Create(bg, pw, "carol", "", false, "", 0, false, &box{}); err != ErrServerFull {
 		t.Fatalf("third create: %v", err)
 	}
 	if ErrServerFull.Error() != proto.ErrRateLimited {
 		t.Fatalf("ErrServerFull goes out as %q", ErrServerFull)
 	}
-	if _, err := m.Join(bg, seats[0].Room, pw, "bob", "", "", 0, &box{}); err != nil {
+	if _, err := m.Join(bg, seats[0].Room, pw, "bob", "", false, "", 0, &box{}); err != nil {
 		t.Fatalf("join at the cap: %v", err)
 	}
-	if _, err := m.CreateFixed(bg, NewCode(), pw, "relay", "khost", "", 0, false, nil, &box{}); err != nil {
+	if _, err := m.CreateFixed(bg, NewCode(), pw, "relay", "khost", true, "", 0, false, nil, &box{}); err != nil {
 		t.Fatalf("hosted room at the cap: %v", err)
 	}
 }
 
 func TestPasswordDeriveTimeoutAndContext(t *testing.T) {
 	m := NewManager(time.Minute)
-	sa, err := m.Create(bg, pw, "alice", "ka", "", 0, false, &box{})
+	sa, err := m.Create(bg, pw, "alice", "ka", true, "", 0, false, &box{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,7 +520,7 @@ func TestPasswordDeriveTimeoutAndContext(t *testing.T) {
 	// Caller context expires while waiting for a slot.
 	cctx, cancel := context.WithTimeout(bg, 25*time.Millisecond)
 	defer cancel()
-	if _, err := m.Join(cctx, sa.Room, pw, "bob", "", "", 0, &box{}); !errors.Is(err, ErrServerBusy) || err.Error() != proto.ErrRateLimited {
+	if _, err := m.Join(cctx, sa.Room, pw, "bob", "", false, "", 0, &box{}); !errors.Is(err, ErrServerBusy) || err.Error() != proto.ErrRateLimited {
 		t.Fatalf("join with full hashSem: %v", err)
 	}
 	if _, err := m.ProbeContext(cctx, sa.Room, pw); !errors.Is(err, ErrServerBusy) {
@@ -492,22 +531,200 @@ func TestPasswordDeriveTimeoutAndContext(t *testing.T) {
 	oldTimeout := hashTimeout
 	hashTimeout = 25 * time.Millisecond
 	defer func() { hashTimeout = oldTimeout }()
-	if _, err := m.Create(bg, pw, "carol", "", "", 0, false, &box{}); !errors.Is(err, ErrServerBusy) {
+	if _, err := m.Create(bg, pw, "carol", "", false, "", 0, false, &box{}); !errors.Is(err, ErrServerBusy) {
 		t.Fatalf("create past hashTimeout: %v", err)
 	}
 
 	// Open rooms skip Argon2, so they still work while hashSem is full.
-	so, err := m.Create(bg, "", "open", "", "", 0, false, &box{})
+	so, err := m.Create(bg, "", "open", "", false, "", 0, false, &box{})
 	if err != nil {
 		t.Fatalf("open create while hashSem full: %v", err)
 	}
-	if _, err := m.Join(bg, so.Room, "", "bob", "", "", 0, &box{}); err != nil {
+	if _, err := m.Join(bg, so.Room, "", "bob", "", false, "", 0, &box{}); err != nil {
 		t.Fatalf("open join while hashSem full: %v", err)
 	}
 
 	release()
 	hashTimeout = oldTimeout
-	if _, err := m.Join(bg, sa.Room, pw, "bob", "", "", 0, &box{}); err != nil {
+	if _, err := m.Join(bg, sa.Room, pw, "bob", "", false, "", 0, &box{}); err != nil {
 		t.Fatalf("join after slots released: %v", err)
+	}
+}
+
+type replaceableBox struct {
+	box
+	closed bool
+}
+
+func (b *replaceableBox) CloseWhenSent() {
+	b.mu.Lock()
+	b.closed = true
+	b.mu.Unlock()
+}
+
+func (b *replaceableBox) wasClosed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
+}
+
+// JoinReplacing removes the named seat (proved by its resume token) as a
+// normal leave before seating the newcomer, closes its outbox, keeps ownership
+// if the replaced seat owned the room, and silently ignores wrong/other-room
+// tokens.
+func TestJoinReplacesSeat(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	m := NewManager(time.Minute)
+	m.now = func() time.Time { return now }
+	m.MinRelayBuild = 0
+	m.MaxPeers = 2
+
+	a1, bb := &replaceableBox{}, &replaceableBox{}
+	a, err := m.Create(bg, pw, "alice", "ka", true, "", 0, false, a1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := m.Join(bg, a.Room, pw, "bob", "kb", true, "", 0, bb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Volunteer(a.Room, a.PeerID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wrong token is ignored silently (here MaxPeers=2 rejects because no seat was removed).
+	if _, err := m.JoinReplacing(bg, a.Room, pw, "alice", "ka", true, "", 0, &proto.ReplaceSeat{PeerID: a.PeerID, Token: "wrong"}, &box{}); err != ErrRoomFull {
+		t.Fatalf("wrong token with full room: %v, want ErrRoomFull", err)
+	}
+	if a1.wasClosed() {
+		t.Fatal("wrong token closed old outbox")
+	}
+
+	// Valid token replaces alice's online seat even at MaxPeers=2, closes its
+	// outbox, announces peer-left + topology + peer-joined + owner, and keeps
+	// ownership on the new seat without briefly electing bob.
+	a2Box := &replaceableBox{}
+	a2, err := m.JoinReplacing(bg, a.Room, pw, "alice", "ka", true, "", 0, &proto.ReplaceSeat{PeerID: a.PeerID, Token: a.Resume}, a2Box)
+	if err != nil {
+		t.Fatalf("replace join: %v", err)
+	}
+	if !a1.wasClosed() {
+		t.Fatal("old outbox was not closed")
+	}
+	if a2.PeerID == a.PeerID {
+		t.Fatal("new seat reused old peer ID")
+	}
+	if a2.Owner != a2.PeerID || ownerOf(m, a.Room) != a2.PeerID {
+		t.Fatalf("owner = %q (room %q), want new alice %q", a2.Owner, ownerOf(m, a.Room), a2.PeerID)
+	}
+	if len(a2.Others) != 1 || a2.Others[0].PeerID != b.PeerID {
+		t.Fatalf("new alice sees %+v, want only bob", a2.Others)
+	}
+	var sawLeft, sawJoined, sawNewOwner, sawBobOwner bool
+	for _, msg := range bb.all() {
+		switch v := msg.(type) {
+		case proto.PeerLeft:
+			if v.PeerID == a.PeerID {
+				sawLeft = true
+			}
+		case proto.PeerJoined:
+			if v.PeerID == a2.PeerID {
+				if !sawLeft {
+					t.Fatal("peer-joined sent before peer-left")
+				}
+				sawJoined = true
+			}
+		case proto.Owner:
+			if v.PeerID == b.PeerID {
+				sawBobOwner = true
+			}
+			if v.PeerID == a2.PeerID {
+				sawNewOwner = true
+			}
+		}
+	}
+	if !sawLeft || !sawJoined || !sawNewOwner || sawBobOwner {
+		t.Fatalf("bob msgs: left=%v joined=%v newOwner=%v bobOwner=%v", sawLeft, sawJoined, sawNewOwner, sawBobOwner)
+	}
+	if tp, ok := lastTopology(&bb.box); !ok || len(tp.Queue) != 0 {
+		t.Fatalf("relay queue not cleared on replace: %+v", tp)
+	}
+
+	// Non-owner replacing own seat does not steal ownership.
+	m.MaxPeers = 0
+	b2Box := &replaceableBox{}
+	b2, err := m.JoinReplacing(bg, a.Room, pw, "bob", "kb", true, "", 0, &proto.ReplaceSeat{PeerID: b.PeerID, Token: b.Resume}, b2Box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bb.wasClosed() {
+		t.Fatal("bob's old outbox was not closed")
+	}
+	if b2.Owner != a2.PeerID || ownerOf(m, a.Room) != a2.PeerID {
+		t.Fatalf("non-owner replace changed owner to %q", b2.Owner)
+	}
+
+	// Wrong token when room has space: ignored silently, join still succeeds
+	// and old peer remains.
+	c, err := m.JoinReplacing(bg, a.Room, pw, "carol", "kc", true, "", 0, &proto.ReplaceSeat{PeerID: b2.PeerID, Token: "nope"}, &box{})
+	if err != nil {
+		t.Fatalf("wrong token join failed: %v", err)
+	}
+	if b2Box.wasClosed() {
+		t.Fatal("wrong token closed bob2")
+	}
+	_ = c
+
+	// Token belonging to a peer in another room is ignored silently.
+	otherBox := &replaceableBox{}
+	other, err := m.Create(bg, pw, "dave", "kd", true, "", 0, false, otherBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.JoinReplacing(bg, a.Room, pw, "eve", "ke", true, "", 0, &proto.ReplaceSeat{PeerID: other.PeerID, Token: other.Resume}, &box{}); err != nil {
+		t.Fatalf("other-room token join failed: %v", err)
+	}
+	if otherBox.wasClosed() {
+		t.Fatal("cross-room replace closed peer in other room")
+	}
+	m.mu.Lock()
+	_, daveStillThere := m.rooms[other.Room].peers[other.PeerID]
+	m.mu.Unlock()
+	if !daveStillThere {
+		t.Fatal("cross-room replace removed peer from other room")
+	}
+}
+
+// Owner replacing a disconnected seat keeps ownership within OwnerReturnWindow
+// (even without an identity key), and loses it after OwnerReturnWindow even
+// before Sweep runs.
+func TestJoinReplacesDisconnectedOwner(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	m := NewManager(time.Hour)
+	m.now = func() time.Time { return now }
+
+	ba, bb := &box{}, &box{}
+	a, _ := m.Create(bg, pw, "alice", "", false, "", 0, false, ba)
+	b, _ := m.Join(bg, a.Room, pw, "bob", "", false, "", 0, bb)
+
+	m.Disconnected(a.Room, a.PeerID, ba)
+	now = now.Add(OwnerReturnWindow - time.Second)
+	a2, err := m.JoinReplacing(bg, a.Room, pw, "alice", "", false, "", 0, &proto.ReplaceSeat{PeerID: a.PeerID, Token: a.Resume}, &box{})
+	if err != nil || a2.Owner != a2.PeerID {
+		t.Fatalf("within window: owner=%q err=%v, want new alice", a2.Owner, err)
+	}
+
+	// Past OwnerReturnWindow (without Sweep): ownership passes on instead of
+	// staying with alice.
+	a2Box := &box{}
+	a2, _ = m.Resume(a.Room, a2.PeerID, a2.Resume, a2Box)
+	m.Disconnected(a.Room, a2.PeerID, a2Box)
+	now = now.Add(OwnerReturnWindow + time.Second)
+	a3, err := m.JoinReplacing(bg, a.Room, pw, "alice", "", false, "", 0, &proto.ReplaceSeat{PeerID: a2.PeerID, Token: a2.Resume}, &box{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a3.Owner != b.PeerID {
+		t.Fatalf("past window: owner=%q, want bob %q", a3.Owner, b.PeerID)
 	}
 }

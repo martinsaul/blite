@@ -4,7 +4,10 @@ package proto
 
 import (
 	"encoding/json"
+	"net"
+	"net/url"
 	"strconv"
+	"strings"
 )
 
 // Version is sent in Welcome so clients can refuse a server they don't understand.
@@ -54,6 +57,10 @@ const (
 	TProbe = "probe"
 	// TSharing reports whether we are sharing video right now (Discord banner).
 	TSharing = "sharing"
+	// THeartbeat is an app-level liveness ping (no payload) sent while the
+	// server advertises Welcome.Heartbeat, so proxies that answer WebSocket
+	// pings on their own cannot keep dead seats alive.
+	THeartbeat = "hb"
 )
 
 // Server -> client message types.
@@ -107,12 +114,48 @@ type Envelope struct {
 	T string `json:"t"`
 }
 
+// IDProofPurpose is the identity.Key.Sign purpose for Create/Join idProof.
+const IDProofPurpose = "blite-seat-v1"
+
+// IDProofMessage builds the bytes signed for Create/Join idProof. host is the
+// lowercased server host[:port] (default ports :80/:443 omitted), typ is
+// TCreate or TJoin, room is the normalized room code ("" for a plain create),
+// idTime is unix seconds, and idKey is the base64 public identity key.
+func IDProofMessage(host, typ, room string, idTime int64, idKey string) []byte {
+	return []byte(strings.ToLower(host) + "\x00" + typ + "\x00" + room + "\x00" + strconv.FormatInt(idTime, 10) + "\x00" + idKey)
+}
+
+// ProofHost returns the lowercased host[:port] from a WebSocket (or HTTP)
+// URL, omitting default ports (:443 for wss/https, :80 for ws/http).
+func ProofHost(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	h := strings.ToLower(u.Host)
+	host, port, err := net.SplitHostPort(h)
+	if err != nil {
+		return h
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (port == "443" && (scheme == "wss" || scheme == "https")) ||
+		(port == "80" && (scheme == "ws" || scheme == "http")) {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
+		return host
+	}
+	return h
+}
+
 // Create asks the server for a new room. The creator becomes its first peer.
 type Create struct {
 	T        string      `json:"t"`
 	Password string      `json:"password"`
 	Name     string      `json:"name"`
-	IDKey    string      `json:"idKey"` // base64 Ed25519 public key
+	IDKey    string      `json:"idKey"`             // base64 Ed25519 public key
+	IDProof  string      `json:"idProof,omitempty"` // base64 Ed25519 signature proving IDKey
+	IDTime   int64       `json:"idTime,omitempty"`  // unix seconds when IDProof was signed
 	Client   *ClientMeta `json:"client,omitempty"`
 	// Room and HostKey: a hosted relay (Phase 2) asks for a fixed room code,
 	// so its share link survives restarts. Needs the server's host key. If
@@ -142,14 +185,24 @@ type Leave struct {
 // LeaveUpdate is Leave.Reason for an in-call update.
 const LeaveUpdate = "update"
 
+// ReplaceSeat names a previous seat in the same room to remove before
+// seating a fresh Join, proved by its resume token.
+type ReplaceSeat struct {
+	PeerID string `json:"peerId"`
+	Token  string `json:"token"`
+}
+
 // Join enters an existing room.
 type Join struct {
-	T        string      `json:"t"`
-	Room     string      `json:"room"`
-	Password string      `json:"password"`
-	Name     string      `json:"name"`
-	IDKey    string      `json:"idKey"`
-	Client   *ClientMeta `json:"client,omitempty"`
+	T        string       `json:"t"`
+	Room     string       `json:"room"`
+	Password string       `json:"password"`
+	Name     string       `json:"name"`
+	IDKey    string       `json:"idKey"`
+	IDProof  string       `json:"idProof,omitempty"` // base64 Ed25519 signature proving IDKey
+	IDTime   int64        `json:"idTime,omitempty"`  // unix seconds when IDProof was signed
+	Client   *ClientMeta  `json:"client,omitempty"`
+	Replaces *ReplaceSeat `json:"replaces,omitempty"`
 }
 
 // ClientMeta describes the client build. All fields are
@@ -233,6 +286,9 @@ type Welcome struct {
 	Plan *Plan `json:"plan,omitempty"`
 	// E2EE: members encrypt media end to end.
 	E2EE bool `json:"e2ee,omitempty"`
+	// Heartbeat: the server accepts THeartbeat ("hb") messages for app-level
+	// liveness. Older servers omit this (false).
+	Heartbeat bool `json:"heartbeat,omitempty"`
 }
 
 // PeerJoined announces a new member to existing members.

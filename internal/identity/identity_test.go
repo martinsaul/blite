@@ -3,6 +3,7 @@ package identity
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -65,6 +66,80 @@ func TestKnownTOFU(t *testing.T) {
 	}
 	if LoadKnown().Check("alice", "K2") != true {
 		t.Fatal("store not persisted")
+	}
+}
+
+// The store is capped, evicts the names seen least recently (across
+// restarts), and is only rewritten for a new name.
+func TestKnownCapAndWrites(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	defer func(n int) { maxKnown = n }(maxKnown)
+	maxKnown = 3
+	k := LoadKnown()
+	for _, n := range []string{"a", "b", "c"} {
+		k.Check(n, "K"+n)
+	}
+	k.Check("a", "Ka") // a seen again: b is now the oldest
+	k.Check("d", "Kd")
+	if len(k.m) != 3 || k.m["b"] != "" {
+		t.Fatalf("after cap: %v, want a, c, d", k.m)
+	}
+
+	// Seeing known names doesn't write the file.
+	if err := os.Remove(k.path); err != nil {
+		t.Fatal(err)
+	}
+	k.Check("a", "Ka")
+	k.Check("c", "Kc")
+	if _, err := os.Stat(k.path); !os.IsNotExist(err) {
+		t.Fatalf("file written without a new name: %v", err)
+	}
+	k.Check("e", "Ke") // drops d, the least recently seen
+	if len(k.m) != 3 || k.m["d"] != "" {
+		t.Fatalf("after second cap: %v, want a, c, e", k.m)
+	}
+
+	// The order survives a restart: a was seen before c.
+	k2 := LoadKnown()
+	if len(k2.m) != 3 || k2.m["a"] != "Ka" || k2.m["c"] != "Kc" || k2.m["e"] != "Ke" {
+		t.Fatalf("reloaded %v", k2.m)
+	}
+	k2.Check("f", "Kf")
+	if k2.m["a"] != "" || k2.m["c"] != "Kc" {
+		t.Fatalf("after reload and cap: %v, want c, e, f", k2.m)
+	}
+
+	// An older, bigger store is cut down on load, and is still a plain map.
+	maxKnown = 2
+	if k3 := LoadKnown(); len(k3.m) != 2 || k3.m["e"] != "Ke" || k3.m["f"] != "Kf" {
+		t.Fatalf("load over cap: %v, want e, f", k3.m)
+	}
+	b, err := os.ReadFile(k2.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plain map[string]string
+	if err := json.Unmarshal(b, &plain); err != nil || len(plain) != 3 {
+		t.Fatalf("file %q: %v", b, err)
+	}
+}
+
+func TestCleanNameStripsControls(t *testing.T) {
+	for in, want := range map[string]string{
+		"Eve\u202egnp.exe":    "Evegnp.exe",
+		"\u2067Mallory\u2069": "Mallory",
+		"a\u200eb\u200fc":     "abc",
+		"bad\nline\r\x07":     "badline",
+		"one\u2028two":        "onetwo",
+		"\x00":                "",
+		"Zoë 👩‍💻":             "Zoë 👩‍💻", // ZWJ in an emoji stays
+	} {
+		if got := CleanName(in); got != want {
+			t.Errorf("CleanName(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := CleanName(strings.Repeat("x\u202e", 30000)); got != strings.Repeat("x", 64) {
+		t.Errorf("long name: %q", got)
 	}
 }
 

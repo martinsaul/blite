@@ -1,5 +1,19 @@
 [
  {
+  "build": 2270,
+  "date": "2026-11-30",
+  "changes": [
+   "If your connection drops and Bellion has to join the room again, your old place in the room is removed, so you no longer show up twice. After a network change Bellion now rejoins by itself for a few minutes.",
+   "Someone who left the room now disappears from the People list even when the connection to them had failed, and removing someone from the room shows an error if it didn't work.",
+   "Security: Bellion proves its identity key when it creates or joins a room, so nobody can take over a room by claiming its owner's key.",
+   "Security: video and audio are only accepted from the person they claim to come from, and replayed frames are dropped.",
+   "Security: if the server announces a different identity key for someone already in the room, Bellion treats it as a key change and warns you, and it ignores messages from people who aren't in the room.",
+   "Security: a member who sends video faster than your computer can show it can no longer fill up its memory, and a single viewer can't make your stream send full frames over and over.",
+   "The Discord sign-in saved by older test versions is now protected like your identity key.",
+   "Feedback is sent without your name when Anonymize is on."
+  ]
+ },
+ {
   "build": 2260,
   "date": "2026-11-28",
   "changes": [

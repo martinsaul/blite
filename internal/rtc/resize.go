@@ -57,7 +57,9 @@ type sendingMsg struct {
 
 // Transcoder is a relay's decoder plus rendition encoders for one origin.
 type Transcoder interface {
-	Push(au []byte)
+	// Push hands it an access unit; false: dropped (its decoder is behind),
+	// so push from the next keyframe on.
+	Push(au []byte) bool
 	ForceKeyframe(layer int)
 	Stop()
 }
@@ -182,7 +184,9 @@ type viewState struct {
 	height, top       int
 	congested         bool
 	lowSince, askedAt time.Time
-	granted           int // height granted, 0 none
+	granted           int    // height granted, 0 none
+	askedFrom         string // relay we asked to transcode this origin (pending reply)
+	transcoder        string // relay granted to transcode this origin
 }
 
 func (rd *renditions) init() {
@@ -653,7 +657,7 @@ func (m *Mesh) fanRendition(origin string, ot *originTrans, layer int, au []byte
 		}
 		for _, p := range pkts {
 			if f.forward(layer, p) {
-				needKey = true
+				needKey = needKey || m.takeKey(v, time.Now())
 				break
 			}
 		}
@@ -844,6 +848,11 @@ func (m *Mesh) gotSending(from string, q sendingMsg) {
 		m.rend.view[origin] = vs
 	}
 	changed := vs.height != q.Height || vs.top != q.Top || vs.congested != q.Congested || vs.from != from
+	if vs.from != from {
+		vs.granted = 0
+		vs.askedFrom = ""
+		vs.transcoder = ""
+	}
 	vs.from, vs.height, vs.top, vs.congested = from, q.Height, q.Top, q.Congested
 	if q.Congested && (q.Height == 360 || q.Height == 540 || q.Height == 720) && q.Height < q.Top {
 		if vs.lowSince.IsZero() {
@@ -871,12 +880,34 @@ func (m *Mesh) gotResizeReply(from string, q resizeReplyMsg) {
 	if vs := m.rend.view[origin]; vs != nil && vs.from == from {
 		if q.OK {
 			vs.granted = q.Height
+			if from != origin && vs.askedFrom == from {
+				vs.transcoder = from
+			}
+			vs.askedFrom = ""
 		} else {
 			vs.granted = 0
+			if vs.askedFrom == "" {
+				vs.transcoder = ""
+			}
+			vs.askedFrom = ""
 		}
 	}
 	m.rend.viewMu.Unlock()
 	m.opt.Log.Info("resize reply", "origin", origin, "from", from, "ok", q.OK, "height", q.Height)
+}
+
+// relayTranscodes reports whether peer from is authorized to send transcoded
+// video frames for origin (re-encrypted with from's own sender key): only when
+// we asked from to transcode origin and it has not dropped the rendition.
+func (m *Mesh) relayTranscodes(origin, from string) bool {
+	if from == "" || from == origin {
+		return false
+	}
+	m.rend.viewMu.Lock()
+	vs := m.rend.view[origin]
+	ok := vs != nil && vs.from == from && (vs.transcoder == from || vs.askedFrom == from)
+	m.rend.viewMu.Unlock()
+	return ok
 }
 
 // forgetView drops what we know about a member as an origin.
@@ -892,6 +923,7 @@ func (m *Mesh) askResizeLocked(origin string, vs *viewState, h int, capped bool,
 	q := resizeMsg{MaxHeight: h, Cap: capped}
 	if origin != vs.from {
 		q.Origin = origin
+		vs.askedFrom = vs.from
 	}
 	m.opt.Log.Info("asking for a rendition", "origin", origin, "provider", vs.from, "maxHeight", h, "cap", capped)
 	go m.sig.Signal(vs.from, signalMsg{Resize: &q})

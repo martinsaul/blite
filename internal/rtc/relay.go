@@ -329,7 +329,7 @@ func (m *Mesh) addVideoRelayTracks(r *remote) error {
 	if err != nil {
 		return err
 	}
-	go m.readLowRTCP(s)
+	go m.readLowRTCP(r, s)
 	r.slotV = make([]*relayFwd, r.nslots)
 	r.txSlots, r.rxSlots = make([]string, r.nslots), make([]string, r.nslots)
 	for i := range r.nslots {
@@ -370,8 +370,8 @@ func drainSender(s *webrtc.RTPSender) {
 	}
 }
 
-// readLowRTCP answers the relay's keyframe requests for our screen-low.
-func (m *Mesh) readLowRTCP(s *webrtc.RTPSender) {
+// readLowRTCP answers the relay's (r's) keyframe requests for our screen-low.
+func (m *Mesh) readLowRTCP(r *remote, s *webrtc.RTPSender) {
 	for {
 		pkts, _, err := s.ReadRTCP()
 		if err != nil {
@@ -380,9 +380,7 @@ func (m *Mesh) readLowRTCP(s *webrtc.RTPSender) {
 		for _, p := range pkts {
 			switch p.(type) {
 			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
-				if m.opt.OnKeyframe != nil {
-					m.opt.OnKeyframe(layerLow)
-				}
+				m.keyFor(r, layerLow)
 			}
 		}
 	}
@@ -419,10 +417,11 @@ func (m *Mesh) readSlotRTCP(r *remote, slot int, s *webrtc.RTPSender) {
 			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
 				o, _ := m.txKey(r, slot)
 				switch src := r.slotV[slot].current(); {
-				case o == "":
+				case o == "" || src < 0 || src >= layerOff:
+				case !m.takeKey(r, time.Now()):
 				case src == srcScreen || src == srcLow:
 					m.pliUpstream(o, src)
-				case src >= 0 && src < layerOff:
+				default:
 					m.transKeyframe(o, src) // a rendition we encode
 				}
 			}
@@ -715,6 +714,9 @@ func (m *Mesh) reconcile() {
 	var want []string
 	for id := range m.members {
 		if time.Since(m.joinedAt[id]) < joinGrace {
+			continue
+		}
+		if m.redials[id] > 0 {
 			continue
 		}
 		if m.directLocked(id) && m.peers[id] == nil && m.me() < id {
@@ -1105,11 +1107,12 @@ func (m *Mesh) gotSlots(from string, slots []string) {
 			up = append(up, o)
 		}
 	}
+	for _, o := range up {
+		delete(m.redials, o)
+	}
 	m.mu.Unlock()
 	for _, o := range up {
-		if m.opt.OnPeer != nil {
-			m.opt.OnPeer(o, m.name(o), "connected")
-		}
+		m.emitPeer(o, "", "connected")
 	}
 }
 

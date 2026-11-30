@@ -2,6 +2,7 @@ package rtc
 
 import (
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/pion/rtp/codecs"
@@ -81,6 +82,54 @@ func (g *keyGate) wait(now time.Time) {
 	if !g.waiting {
 		g.waiting, g.since, g.asks = true, now, 0
 	}
+}
+
+// keyBudget limits the keyframes one peer can make an encoder produce: each
+// costs every viewer of that encoder bits, so a peer asking nonstop (PLIs,
+// layer switches) must not set the rate for everyone. It allows keyBurst at
+// once, then one per keyRefill; a relay, asking for the viewers behind it
+// too, relayKeyBurst and one per relayKeyRefill. Asks within keySpacing of
+// the last one it allowed are refused for free: the encoder would ignore
+// them anyway.
+type keyBudget struct {
+	mu      sync.Mutex
+	tokens  float64
+	at      time.Time // tokens counted up to here; zero: full
+	allowed time.Time
+}
+
+const (
+	keyBurst       = 3
+	keyRefill      = 2 * time.Second
+	relayKeyBurst  = 6
+	relayKeyRefill = 500 * time.Millisecond
+	keySpacing     = 500 * time.Millisecond // the encoders' own throttle
+)
+
+// take spends one keyframe of the budget (relay: a relay's); false if none
+// is left.
+func (b *keyBudget) take(now time.Time, relay bool) bool {
+	burst, refill := float64(keyBurst), keyRefill
+	if relay {
+		burst, refill = relayKeyBurst, relayKeyRefill
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.allowed.IsZero() && now.Sub(b.allowed) < keySpacing {
+		return false
+	}
+	if b.at.IsZero() {
+		b.tokens = burst
+	} else {
+		b.tokens = min(burst, b.tokens+float64(now.Sub(b.at))/float64(refill))
+	}
+	b.at = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	b.allowed = now
+	return true
 }
 
 // HasIDR reports whether an Annex-B access unit is an IDR picture. All its

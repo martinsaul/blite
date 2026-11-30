@@ -1,4 +1,4 @@
 # Stamped by git archive (export-subst, .gitattributes); read by
 # scripts/version.sh when there's no BUILD file and no .git.
-sha=3b1b6f0c2b06db04f6e26c4aedb12cd89c21a5b7
-describe=build-root-299-g3b1b6f0
+sha=b90892ae491bb429ec2c7b1505e5c7248905e005
+describe=build-root-313-gb90892a

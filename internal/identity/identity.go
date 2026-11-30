@@ -20,6 +20,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"blite/internal/secret"
 )
@@ -233,40 +235,109 @@ func SafetyCode(idKeys []string) string {
 	return strings.Join(groups, " ")
 }
 
+// maxKnown caps the trust-on-first-use store; the names seen least recently
+// go first.
+var maxKnown = 2000
+
 // Known is the trust-on-first-use store: display name -> idKey.
 type Known struct {
 	mu   sync.Mutex
 	path string
 	m    map[string]string
+	seen map[string]uint64 // name -> when last checked (a counter)
+	now  uint64
 }
 
 // LoadKnown reads known_peers.json from the config dir (missing = empty).
 func LoadKnown() *Known {
-	k := &Known{m: map[string]string{}}
+	k := &Known{m: map[string]string{}, seen: map[string]uint64{}}
 	if d, err := dir(); err == nil {
 		k.path = filepath.Join(d, "known_peers.json")
 		if b, err := os.ReadFile(k.path); err == nil {
-			json.Unmarshal(b, &k.m)
+			k.load(b)
 		}
 	}
+	k.evict()
 	return k
 }
 
+// load reads the store's entries in file order, which save keeps from least
+// to most recently seen.
+func (k *Known) load(b []byte) {
+	d := json.NewDecoder(bytes.NewReader(b))
+	if t, err := d.Token(); err != nil || t != json.Delim('{') {
+		return
+	}
+	for d.More() {
+		t, err := d.Token()
+		name, ok := t.(string)
+		if err != nil || !ok {
+			return
+		}
+		var key string
+		if err := d.Decode(&key); err != nil {
+			return
+		}
+		k.now++
+		k.m[name], k.seen[name] = key, k.now
+	}
+}
+
+// evict drops the least recently seen names above maxKnown.
+func (k *Known) evict() (dropped bool) {
+	for len(k.m) > maxKnown {
+		oldest, at := "", uint64(0)
+		for n := range k.m {
+			if s := k.seen[n]; oldest == "" || s < at {
+				oldest, at = n, s
+			}
+		}
+		delete(k.m, oldest)
+		delete(k.seen, oldest)
+		dropped = true
+	}
+	return dropped
+}
+
+// save writes the store as a JSON object, least recently seen first.
+func (k *Known) save() {
+	if k.path == "" {
+		return
+	}
+	names := make([]string, 0, len(k.m))
+	for n := range k.m {
+		names = append(names, n)
+	}
+	sort.Slice(names, func(i, j int) bool { return k.seen[names[i]] < k.seen[names[j]] })
+	var buf bytes.Buffer
+	buf.WriteString("{")
+	for i, n := range names {
+		if i > 0 {
+			buf.WriteString(",")
+		}
+		name, _ := json.Marshal(n)
+		key, _ := json.Marshal(k.m[n])
+		fmt.Fprintf(&buf, "\n  %s: %s", name, key)
+	}
+	buf.WriteString("\n}")
+	os.MkdirAll(filepath.Dir(k.path), 0o700)
+	os.WriteFile(k.path, buf.Bytes(), 0o600)
+}
+
 // Check records name -> idKey on first sight and reports whether a previously
-// seen name now has a different key.
+// seen name now has a different key. The file is only written for a new
+// name; how recently known names were seen is saved along with it.
 func (k *Known) Check(name, idKey string) (changed bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	k.now++
 	if old, ok := k.m[name]; ok {
+		k.seen[name] = k.now
 		return old != idKey
 	}
-	k.m[name] = idKey
-	if k.path != "" {
-		if b, err := json.MarshalIndent(k.m, "", "  "); err == nil {
-			os.MkdirAll(filepath.Dir(k.path), 0o700)
-			os.WriteFile(k.path, b, 0o600)
-		}
-	}
+	k.m[name], k.seen[name] = idKey, k.now
+	k.evict()
+	k.save()
 	return false
 }
 
@@ -289,15 +360,27 @@ func Display(name, idKey string) string {
 	return name
 }
 
-// CleanName makes a user's chosen display name valid: trimmed, no '#'
-// (reserved for the tag), at most 64 bytes. "" if nothing is left.
+// CleanName makes a display name valid: trimmed, no '#' (reserved for the
+// tag), no control, line break or text direction characters, at most 64
+// bytes. "" if nothing is left.
 func CleanName(s string) string {
-	s = strings.TrimSpace(strings.ReplaceAll(s, "#", ""))
+	s = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r == '#' || unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp) || bidiControl(r) {
+			return -1
+		}
+		return r
+	}, s))
 	for len(s) > 64 {
-		r := []rune(s)
-		s = string(r[:len(r)-1])
+		_, n := utf8.DecodeLastRuneInString(s)
+		s = s[:len(s)-n]
 	}
 	return s
+}
+
+// bidiControl reports whether r changes the direction of the text around it.
+func bidiControl(r rune) bool {
+	return r == '\u061c' || r == '\u200e' || r == '\u200f' ||
+		(r >= '\u202a' && r <= '\u202e') || (r >= '\u2066' && r <= '\u2069')
 }
 
 // LoadName returns the display name the user chose ("" = never set).

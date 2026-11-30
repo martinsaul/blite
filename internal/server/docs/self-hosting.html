@@ -23,6 +23,7 @@ docker run -p 127.0.0.1:8080:8080 blite-signal</code></pre>
   <tr><td><code>BLITE_ADDR</code></td><td><code>:8080</code></td><td>Listen address</td></tr>
   <tr><td><code>BLITE_TRUST_PROXY</code></td><td><code>false</code></td><td>Take the client IP from <code>CF-Connecting-IP</code> / <code>X-Forwarded-For</code> (requires <code>BLITE_TRUSTED_PROXIES</code>)</td></tr>
   <tr><td><code>BLITE_TRUSTED_PROXIES</code></td><td>unset</td><td>Comma-separated addresses or networks of your proxy; required when <code>BLITE_TRUST_PROXY=true</code></td></tr>
+  <tr><td><code>BLITE_PUBLIC_HOSTS</code></td><td>unset</td><td>Extra host names (<code>host</code> or <code>host:port</code>, comma-separated) accepted when verifying client identity proofs in addition to the request's <code>Host</code> header (only needed if a proxy rewrites <code>Host</code>)</td></tr>
   <tr><td><code>BLITE_TURN_SECRET</code> + <code>BLITE_TURN_URLS</code></td><td>unset</td><td>coturn <code>use-auth-secret</code> credentials handed to peers (6 h lifetime)</td></tr>
   <tr><td><code>BLITE_ICE_JSON</code></td><td>unset</td><td>A fixed ICE server list (JSON array) instead</td></tr>
   <tr><td><code>BLITE_REPORT_DIR</code></td><td>unset</td><td>Accept client log reports into this directory (kept 72 hours)</td></tr>

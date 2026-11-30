@@ -461,13 +461,14 @@ func (r *reporter) send(ctx context.Context, anon bool) error {
 // problem, with the diagnostics (no names, keys or links) if they agreed.
 // The server keeps it as a report of kind "feedback".
 func (r *reporter) feedback(ctx context.Context, kind, text, details string) error {
+	anon := app.AnonymizeLogs()
 	rep := r.base
-	rep.Name, rep.Kind, rep.Note = r.name(), "feedback", kind
+	rep.Name, rep.Kind, rep.Note = r.reportName(anon), "feedback", kind
 	rep.Log = "feedback (" + kind + "):\n" + redact.Text(text) + "\n"
 	if details != "" {
 		rep.Log += "\n===== diagnostics\n" + redact.Text(details)
 	}
 	err := diag.SendReport(ctx, r.server, rep)
-	r.log.Info("feedback sent", "kind", kind, "chars", len(text), "err", err)
+	r.log.Info("feedback sent", "kind", kind, "chars", len(text), "anon", anon, "err", err)
 	return err
 }

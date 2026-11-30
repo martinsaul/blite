@@ -11,6 +11,7 @@ services:
     environment:
       BLITE_ADDR: ":8080"
       BLITE_REPORT_DIR: /reports # optional: accept client log reports
+      # GOMEMLIMIT: 400MiB # the image's default soft heap limit, for 512 MiB of memory: keep it below the container's limit
     volumes:
       - ./reports:/reports
     ports:

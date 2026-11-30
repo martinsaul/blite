@@ -46,6 +46,7 @@ type snapPeer struct {
 	ID     string     `json:"id"`
 	Name   string     `json:"name"`
 	IDKey  string     `json:"idKey,omitempty"`
+	Proven bool       `json:"proven,omitempty"`
 	Ver    string     `json:"ver,omitempty"`
 	Build  int        `json:"build,omitempty"`
 	Caps   proto.Caps `json:"caps"`
@@ -83,7 +84,7 @@ func (r *Room) snap() snapRoom {
 	}
 	for _, id := range r.order {
 		p := r.peers[id]
-		sr.Peers = append(sr.Peers, snapPeer{ID: p.ID, Name: p.Name, IDKey: p.IDKey, Ver: p.Ver, Build: p.Build, Caps: p.caps, Resume: p.resume[:], LostAt: p.lostAt})
+		sr.Peers = append(sr.Peers, snapPeer{ID: p.ID, Name: p.Name, IDKey: p.IDKey, Proven: p.proven, Ver: p.Ver, Build: p.Build, Caps: p.caps, Resume: p.resume[:], LostAt: p.lostAt})
 	}
 	return sr
 }
@@ -179,7 +180,7 @@ func (m *Manager) restoreRoom(sr snapRoom, note func(string)) *Room {
 			note(fmt.Sprintf("dropped unreadable member %q", sp.ID))
 			continue
 		}
-		p := &Peer{ID: sp.ID, Name: sp.Name, IDKey: sp.IDKey, Ver: sp.Ver, Build: sp.Build, caps: sp.Caps, lostAt: sp.LostAt}
+		p := &Peer{ID: sp.ID, Name: sp.Name, IDKey: sp.IDKey, proven: sp.Proven && sp.IDKey != "", Ver: sp.Ver, Build: sp.Build, caps: sp.Caps, lostAt: sp.LostAt}
 		copy(p.resume[:], sp.Resume)
 		r.peers[p.ID] = p
 		r.order = append(r.order, p.ID)

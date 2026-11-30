@@ -335,7 +335,7 @@ func (s *Server) linkURL(key string) string {
 
 // handleDiscordFollow is the app's follow socket (proto.DiscordMsg).
 func (s *Server) handleDiscordFollow(w http.ResponseWriter, r *http.Request) {
-	ip := s.clientIP(r)
+	ip := s.clientKey(r)
 	if s.lookIP.Blocked(ip) {
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return
@@ -450,7 +450,7 @@ func (s *Server) handleDiscordFollow(w http.ResponseWriter, r *http.Request) {
 // handleDiscordLinked is where Discord sends the browser back: it ties the
 // account to the install that asked and tells its app.
 func (s *Server) handleDiscordLinked(w http.ResponseWriter, r *http.Request) {
-	ip := s.clientIP(r)
+	ip := s.clientKey(r)
 	if s.lookIP.Blocked(ip) {
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return

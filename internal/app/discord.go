@@ -15,6 +15,7 @@ import (
 
 	"blite/internal/discord"
 	"blite/internal/proto"
+	"blite/internal/secret"
 )
 
 // Discord is the voice channel the user is in on Discord and the session
@@ -66,9 +67,22 @@ func loadDiscordToken() *discordToken {
 	if err != nil {
 		return nil
 	}
+	raw := strings.TrimSpace(string(b))
+	sealed := secret.Sealed(raw)
+	if sealed {
+		plain, err := secret.Open(raw)
+		if err != nil {
+			return nil
+		}
+		defer clear(plain)
+		b = plain
+	}
 	var t discordToken
 	if json.Unmarshal(b, &t) != nil || t.Refresh == "" {
 		return nil
+	}
+	if !sealed && secret.Enabled {
+		saveDiscordToken(&t)
 	}
 	return &t
 }
@@ -82,9 +96,25 @@ func saveDiscordToken(t *discordToken) {
 		os.Remove(p)
 		return
 	}
-	os.MkdirAll(filepath.Dir(p), 0o700)
-	b, _ := json.Marshal(t)
-	os.WriteFile(p, b, 0o600)
+	b, err := json.Marshal(t)
+	if err != nil {
+		return
+	}
+	defer clear(b)
+	out := b
+	if secret.Enabled {
+		s, err := secret.Seal(b)
+		if err != nil {
+			return
+		}
+		out = []byte(s + "\n")
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return
+	}
+	if err := os.WriteFile(p, out, 0o600); err == nil {
+		_ = os.Chmod(p, 0o600)
+	}
 }
 
 // httpBase turns the signaling URL (wss://host/ws) into https://host.

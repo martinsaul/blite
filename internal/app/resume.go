@@ -114,6 +114,9 @@ func (a *App) Resume(ctx context.Context) (ok bool, err error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancel()
 	a.syncPortMapForNextSession()
+	a.mu.Lock()
+	a.stopRejoinLocked()
+	a.mu.Unlock()
 	cfg := a.config()
 	if r.Server != "" { // the server the call was on; older files: the default
 		cfg.Server = r.Server

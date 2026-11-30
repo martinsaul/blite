@@ -67,8 +67,9 @@ type signalMsg struct {
 // Options configure a Mesh.
 type Options struct {
 	// OnVideo receives each remote peer's H.264 access units (Annex-B), from
-	// that peer's receive goroutine.
-	OnVideo func(peerID string, au []byte)
+	// that peer's receive goroutine. False: it dropped the access unit (its
+	// decoder is behind), so the stream resumes at the next keyframe.
+	OnVideo func(peerID string, au []byte) bool
 	// OnPeer is told when a peer connects (state "connected"), drops and
 	// reconnects ("reconnecting"), can't be reached for now ("unreachable",
 	// we try again) or goes away ("gone").
@@ -122,7 +123,8 @@ type Options struct {
 	OnSending func(origin string, height, top int, congested bool)
 	// OnRenamed is told a member's new display name.
 	OnRenamed func(peerID, name string)
-	// OnKeyChanged is told when a member's identity key changes on resume.
+	// OnKeyChanged is told when a member's identity key changes (on resume,
+	// or announced again by the server).
 	OnKeyChanged func(peerID, name string)
 	// OnOwner is told the room's owner whenever it changes ("" = none).
 	OnOwner func(peerID string)
@@ -196,10 +198,11 @@ type Mesh struct {
 	rend    renditions
 	// statsMu keeps GetStats and Close of a PeerConnection apart: Pion
 	// races between the two.
-	statsMu sync.RWMutex
-	port    int       // our UDP port with opt.Port
-	release sync.Once // of opt.Port
-	crypt   *crypt    // nil = the room's media isn't encrypted end to end
+	statsMu  sync.RWMutex
+	peerCbMu sync.Mutex // serializes OnPeer callbacks so stale events can't follow "gone"
+	port     int        // our UDP port with opt.Port
+	release  sync.Once  // of opt.Port
+	crypt    *crypt     // nil = the room's media isn't encrypted end to end
 }
 
 // closePC marks r closing and closes its PeerConnection, never during Stats.
@@ -264,6 +267,7 @@ type remote struct {
 	id         string
 	offerer    bool // we sent the first offer; we also drive ICE restarts
 	restarts   int
+	watching   bool // watchdog goroutine is running (m.mu)
 	pc         *webrtc.PeerConnection
 	ice        *webrtc.ICETransport
 	fwd        *forwarder
@@ -280,6 +284,7 @@ type remote struct {
 	lastRR     atomic.Int64  // unix nanos of the last receiver report for our video
 	connected  atomic.Bool   // PeerConnection is currently Connected
 	closing    atomic.Bool   // closePC has started; GetStats must not run
+	keys       keyBudget     // keyframes this peer may still make us send
 	relayTracks
 	rendState
 }
@@ -346,7 +351,7 @@ func New(sig *sigclient.Client, opt Options) (*Mesh, error) {
 		m.plan = planFromTopology(proto.Topology{Queue: w.RelayQueue, Paused: w.RelayPaused, Waiting: w.RelayWaiting})
 	}
 	if sig.Welcome.E2EE {
-		m.crypt = newCrypt()
+		m.crypt = newCrypt(sig.Welcome.PeerID)
 	}
 	m.relaying = m.amRelayLocked()
 	m.rend.init()
@@ -363,7 +368,8 @@ func New(sig *sigclient.Client, opt Options) (*Mesh, error) {
 	}
 	m.lowKbps.Store(int32(lowKbps[levelLow]))
 	m.audio = newAudioTrack(trackAudio)
-	for _, p := range sig.Welcome.Peers {
+	peers := others(sig.Welcome.Peers, sig.Welcome.PeerID)
+	for _, p := range peers {
 		m.names[p.PeerID] = p.Name
 		m.idKeys[p.PeerID] = p.IDKey
 		m.vers[p.PeerID] = p.Client
@@ -371,13 +377,13 @@ func New(sig *sigclient.Client, opt Options) (*Mesh, error) {
 		m.members[p.PeerID] = true
 	}
 	if m.crypt != nil {
-		for _, p := range sig.Welcome.Peers {
+		for _, p := range peers {
 			m.sendKX(p.PeerID)
 		}
 	}
 	// As the newcomer we offer to everyone we connect to: all of them in a
 	// mesh, only the relay in relay mode.
-	for _, p := range sig.Welcome.Peers {
+	for _, p := range peers {
 		if !m.direct(p.PeerID) {
 			continue
 		}
@@ -430,20 +436,24 @@ func (m *Mesh) WriteVideo(layer int, au []byte, d time.Duration) {
 	}
 	m.rend.layerBytes[layer].Add(wireBytes)
 	m.mu.Lock()
-	fwds := make([]*forwarder, 0, 2*len(m.peers))
+	peers := make([]*remote, 0, len(m.peers))
 	for _, r := range m.peers {
-		fwds = append(fwds, r.fwd)
+		peers = append(peers, r)
 		// screen-low (relay mode): its want follows the topology and screen.
 		if want := m.lowWantLocked(r); want != lowWant(r) && r.lowFwd.setWant(want) && m.opt.OnKeyframe != nil {
 			defer m.opt.OnKeyframe(layerLow)
 		}
-		fwds = append(fwds, r.lowFwd)
 	}
 	m.mu.Unlock()
+	// A forwarder waiting to switch asks for a keyframe with every access
+	// unit until one comes: the switch's peer pays for it.
 	needKey := false
-	for _, f := range fwds {
-		if f.forward(layer, pkts) {
-			needKey = true
+	now := time.Now()
+	for _, r := range peers {
+		for _, f := range [2]*forwarder{r.fwd, r.lowFwd} {
+			if f.forward(layer, pkts) && !needKey {
+				needKey = m.takeKey(r, now)
+			}
 		}
 	}
 	if needKey && m.opt.OnKeyframe != nil {
@@ -532,9 +542,17 @@ func (m *Mesh) loop() {
 			m.opt.Log.Info("signaling closed", "err", ev.Err)
 			m.sigErr = ev.Err
 			return
+		case ev.Joined != nil && ev.Joined.PeerID == m.me():
+			m.opt.Log.Warn("ignoring peer-joined for ourselves")
 		case ev.Joined != nil:
 			m.mu.Lock()
 			wasMember := m.members[ev.Joined.PeerID]
+			// A member announced again with another identity key is someone
+			// else as far as we can tell, as on resume.
+			rekeyed := wasMember && m.idKeys[ev.Joined.PeerID] != ev.Joined.IDKey
+			if rekeyed && m.keyChangedLocked(ev.Joined.PeerID) {
+				clear(m.rehomingWatch)
+			}
 			m.names[ev.Joined.PeerID] = ev.Joined.Name
 			m.idKeys[ev.Joined.PeerID] = ev.Joined.IDKey
 			m.vers[ev.Joined.PeerID] = ev.Joined.Client
@@ -548,6 +566,12 @@ func (m *Mesh) loop() {
 				}
 			}
 			m.mu.Unlock()
+			if rekeyed {
+				m.keyChanged([]string{ev.Joined.PeerID})
+				if m.crypt != nil {
+					m.cryptRotate()
+				}
+			}
 			if m.crypt != nil {
 				m.sendKX(ev.Joined.PeerID)
 			}
@@ -557,11 +581,20 @@ func (m *Mesh) loop() {
 			if relayedWish >= 0 {
 				_ = m.sendCap(ev.Joined.PeerID, relayedWish, true)
 			}
+			if rekeyed {
+				m.pushDemand()
+				m.checkAllWatching()
+				m.triggerRebalance()
+				if m.opt.OnKeyChanged != nil {
+					m.opt.OnKeyChanged(ev.Joined.PeerID, ev.Joined.Name)
+				}
+			}
 			if !wasMember && m.opt.OnJoined != nil {
 				m.opt.OnJoined(ev.Joined.PeerID, ev.Joined.Name)
 			}
 		case ev.Left != "":
 			m.mu.Lock()
+			wasMember := m.members[ev.Left]
 			wasRelay := m.isRelayLocked(ev.Left)
 			delete(m.members, ev.Left)
 			delete(m.caps, ev.Left)
@@ -572,8 +605,9 @@ func (m *Mesh) loop() {
 			}
 			delete(m.origins, ev.Left)
 			delete(m.joinedAt, ev.Left)
+			delete(m.redials, ev.Left)
 			m.mu.Unlock()
-			m.drop(ev.Left)
+			m.drop(ev.Left, wasMember)
 			if m.crypt != nil {
 				m.cryptLeft(ev.Left)
 			}
@@ -613,7 +647,7 @@ func (m *Mesh) loop() {
 			present := map[string]bool{}
 			var joined, keyChanged, renamed []proto.Peer
 			m.mu.Lock()
-			for _, p := range ev.Resumed {
+			for _, p := range others(ev.Resumed, m.me()) {
 				present[p.PeerID] = true
 				if !m.members[p.PeerID] {
 					joined = append(joined, p)
@@ -648,15 +682,13 @@ func (m *Mesh) loop() {
 				}
 			}
 			changedID := map[string]bool{}
+			var changedIDs []string
 			for _, p := range keyChanged {
 				changedID[p.PeerID] = true
-				if m.isRelayLocked(p.PeerID) {
+				changedIDs = append(changedIDs, p.PeerID)
+				if m.keyChangedLocked(p.PeerID) {
 					relayGone = true
 				}
-				delete(m.watchingPeer, p.PeerID)
-				delete(m.rehomingWatch, p.PeerID)
-				delete(m.origins, p.PeerID)
-				delete(m.redials, p.PeerID)
 			}
 			if relayGone {
 				clear(m.rehomingWatch)
@@ -671,18 +703,12 @@ func (m *Mesh) loop() {
 			clear(m.demand)
 			m.mu.Unlock()
 			for _, id := range gone {
-				m.drop(id)
+				m.drop(id, true)
 			}
-			for _, p := range keyChanged {
-				m.dropConn(p.PeerID)
-				m.forgetDemand(p.PeerID)
-			}
+			m.keyChanged(changedIDs)
 			if m.crypt != nil {
 				for _, id := range gone {
 					m.cryptForget(id, m.crypt.grace)
-				}
-				for _, p := range keyChanged {
-					m.cryptForget(p.PeerID, 0)
 				}
 				if len(gone) > 0 || len(keyChanged) > 0 {
 					m.cryptRotate()
@@ -801,16 +827,20 @@ func (m *Mesh) newPeer(id string) (*remote, error) {
 		m.opt.Log.Info("peer state", "peer", id, "state", s.String())
 		switch s {
 		case webrtc.PeerConnectionStateConnected:
-			r.connected.Store(true)
 			m.mu.Lock()
-			r.restarts = 0
-			delete(m.redials, id)
+			cur := m.peers[id] == r
+			if cur {
+				r.connected.Store(true)
+				r.restarts = 0
+				delete(m.redials, id)
+			}
 			m.mu.Unlock()
+			if !cur {
+				return
+			}
 			m.resendSending(r)
 			m.triggerRebalance()
-			if m.opt.OnPeer != nil {
-				m.opt.OnPeer(id, m.name(id), "connected")
-			}
+			m.emitPeer(id, "", "connected")
 			m.forgetProviders()
 			m.mu.Lock()
 			fwd := m.forwardingLocked() && m.peers[id] == r
@@ -826,14 +856,24 @@ func (m *Mesh) newPeer(id string) (*remote, error) {
 			m.checkWatching(id)
 		case webrtc.PeerConnectionStateDisconnected, webrtc.PeerConnectionStateFailed:
 			r.connected.Store(false)
+			m.mu.Lock()
+			cur := m.peers[id] == r
+			start := cur && !r.watching
+			if start {
+				r.watching = true
+			}
+			m.mu.Unlock()
+			if !cur {
+				return
+			}
 			if s == webrtc.PeerConnectionStateDisconnected {
 				m.snapshotPairs(r)
 			}
 			m.forgetProviders()
-			if m.opt.OnPeer != nil {
-				m.opt.OnPeer(id, m.name(id), "reconnecting")
+			m.emitPeer(id, "", "reconnecting")
+			if start {
+				go m.watchdog(r)
 			}
-			go m.watchdog(r)
 		case webrtc.PeerConnectionStateClosed:
 			r.connected.Store(false)
 		}
@@ -845,6 +885,11 @@ func (m *Mesh) newPeer(id string) (*remote, error) {
 
 	m.forgetDemand(id)
 	m.mu.Lock()
+	if !m.members[id] {
+		m.mu.Unlock()
+		m.closePC(r)
+		return nil, errors.New("peer left")
+	}
 	old := m.peers[id]
 	m.peers[id] = r
 	m.mu.Unlock()
@@ -857,52 +902,72 @@ func (m *Mesh) newPeer(id string) (*remote, error) {
 // watchdog gives a broken connection a chance: after 5 s still not connected,
 // the offerer restarts ICE (new candidates over signaling), up to maxRestarts
 // times; the answerer just waits for that. Then the peer is dropped.
-const (
+var (
 	restartAfter = 5 * time.Second
-	maxRestarts  = 4
+	redialFirst  = 10 * time.Second
+)
+
+const (
+	maxRestarts = 4
+	redialMax   = time.Minute
 )
 
 func (m *Mesh) watchdog(r *remote) {
-	time.Sleep(restartAfter)
-	if !m.current(r) {
-		return
-	}
-	switch r.pc.ConnectionState() {
-	case webrtc.PeerConnectionStateConnected, webrtc.PeerConnectionStateClosed:
-		return
-	}
-	m.snapshotPairs(r)
-	m.mu.Lock()
-	r.restarts++
-	n, offerer := r.restarts, r.offerer
-	m.mu.Unlock()
-	if n > maxRestarts {
-		m.unreachable(r, offerer)
-		return
-	}
-	if offerer {
-		m.opt.Log.Info("ICE restart", "peer", r.id, "attempt", n)
-		if err := m.restartICE(r); err != nil {
-			m.opt.Log.Warn("ICE restart", "peer", r.id, "err", err)
+	for {
+		select {
+		case <-m.done:
+			return
+		case <-time.After(restartAfter):
+		}
+		m.mu.Lock()
+		if m.peers[r.id] != r {
+			r.watching = false
+			m.mu.Unlock()
+			return
+		}
+		switch r.pc.ConnectionState() {
+		case webrtc.PeerConnectionStateConnected, webrtc.PeerConnectionStateClosed:
+			r.watching = false
+			m.mu.Unlock()
+			return
+		}
+		m.mu.Unlock()
+		m.snapshotPairs(r)
+		m.mu.Lock()
+		if m.peers[r.id] != r {
+			r.watching = false
+			m.mu.Unlock()
+			return
+		}
+		r.restarts++
+		n, offerer := r.restarts, r.offerer
+		if n > maxRestarts {
+			r.watching = false
+			m.mu.Unlock()
+			m.unreachable(r, offerer)
+			return
+		}
+		m.mu.Unlock()
+		if offerer {
+			m.opt.Log.Info("ICE restart", "peer", r.id, "attempt", n)
+			if err := m.restartICE(r); err != nil {
+				m.opt.Log.Warn("ICE restart", "peer", r.id, "err", err)
+			}
 		}
 	}
-	go m.watchdog(r)
 }
 
 // A peer we can't connect to stays a member (they are in the room): we
 // close the connection, say "unreachable", and the side that offered
 // offers again after a growing pause, as long as they stay (the other side
 // waits for that offer).
-const (
-	redialFirst = 10 * time.Second
-	redialMax   = time.Minute
-)
-
 func (m *Mesh) unreachable(r *remote, offerer bool) {
 	m.mu.Lock()
-	if m.peers[r.id] == r {
-		delete(m.peers, r.id)
+	if m.peers[r.id] != r || !m.members[r.id] {
+		m.mu.Unlock()
+		return
 	}
+	delete(m.peers, r.id)
 	if m.redials == nil {
 		m.redials = map[string]int{}
 	}
@@ -913,11 +978,12 @@ func (m *Mesh) unreachable(r *remote, offerer bool) {
 	m.logPairs(r)
 	m.closePC(r)
 	m.recyclePort()
+	if !m.HasMember(r.id) {
+		return
+	}
 	wait := min(redialFirst<<n, redialMax)
 	m.opt.Log.Info("can't reach peer, trying again later", "peer", r.id, "offerer", offerer, "in", wait)
-	if m.opt.OnPeer != nil {
-		m.opt.OnPeer(r.id, name, "unreachable")
-	}
+	m.emitPeer(r.id, name, "unreachable")
 	if !offerer {
 		return
 	}
@@ -1056,12 +1122,25 @@ func (m *Mesh) readRTCP(r *remote, s *webrtc.RTPSender) {
 					m.observe(r, rr{lost: float64(rep.FractionLost) / 256, rtt: rrRTT(rep, now)})
 				}
 			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
-				if cur, _ := r.fwd.layers(); cur >= 0 && cur < numLayers && m.opt.OnKeyframe != nil {
-					m.opt.OnKeyframe(cur)
+				if cur, _ := r.fwd.layers(); cur >= 0 && cur < numLayers {
+					m.keyFor(r, cur)
 				}
 			}
 		}
 	}
+}
+
+// keyFor asks the local encoder of layer for a keyframe on r's behalf,
+// within r's budget.
+func (m *Mesh) keyFor(r *remote, layer int) {
+	if m.opt.OnKeyframe != nil && m.takeKey(r, time.Now()) {
+		m.opt.OnKeyframe(layer)
+	}
+}
+
+// takeKey spends one keyframe of r's budget, a relay's if r relays.
+func (m *Mesh) takeKey(r *remote, now time.Time) bool {
+	return r.keys.take(now, m.isRelay(r.id))
 }
 
 // drainRTCP reads a receiver's incoming RTCP: Pion's interceptors only see
@@ -1348,7 +1427,7 @@ func (m *Mesh) receive(r *remote, t *webrtc.TrackRemote) {
 			for _, f := range rx.push(pkt) {
 				m.fanAudio(o, r.id, f)
 				if m.opt.OnAudio != nil && len(f.data) > 0 && !m.opt.Headless {
-					if d, ok := m.decAudio(f.data); ok {
+					if d, ok := m.decAudio(oid, f.data); ok {
 						m.opt.OnAudio(oid, d)
 					}
 				}
@@ -1366,21 +1445,35 @@ func (m *Mesh) receive(r *remote, t *webrtc.TrackRemote) {
 		}
 		sb.Push(pkt)
 		for s := sb.Pop(); s != nil; s = sb.Pop() {
-			au, ok := m.decVideo(s.Data)
+			transcoder := ""
+			if isSlot && m.relayTranscodes(oid, r.id) {
+				transcoder = r.id
+			}
+			au, ok := m.decVideo(oid, transcoder, s.Data)
 			if !ok {
 				kg.lost() // what follows references frames we couldn't decode
 				continue
 			}
-			if !kg.pass(au, s.PrevDroppedPackets) {
-				continue
-			}
-			if tr != nil {
-				tr.Push(au)
-			}
-			if play && m.opt.OnVideo != nil {
-				m.opt.OnVideo(oid, au)
+			if kg.pass(au, s.PrevDroppedPackets) {
+				m.deliver(kg, tr, play, oid, au)
 			}
 		}
+	}
+}
+
+// deliver hands an access unit that passed kg to origin oid's transcoder
+// (nil: none) and, if play, to OnVideo. If either dropped it, what follows
+// waits for the next keyframe: decoded without it, it would smear.
+func (m *Mesh) deliver(kg *keyGate, tr Transcoder, play bool, oid string, au []byte) {
+	ok := true
+	if tr != nil {
+		ok = tr.Push(au)
+	}
+	if play && m.opt.OnVideo != nil {
+		ok = m.opt.OnVideo(oid, au) && ok
+	}
+	if !ok {
+		kg.lost()
 	}
 }
 
@@ -1568,9 +1661,7 @@ func (m *Mesh) reject(from string, err error) {
 	if r != nil {
 		m.closePC(r)
 	}
-	if m.opt.OnPeer != nil {
-		m.opt.OnPeer(from, name, "untrusted")
-	}
+	m.emitPeer(from, name, "untrusted")
 }
 
 func (m *Mesh) offer(id string) error {
@@ -1603,12 +1694,35 @@ func sdpFingerprint(sdp string) string {
 	return ""
 }
 
+var strangerLog struct {
+	sync.Mutex
+	at time.Time
+}
+
+// logStranger notes a signal from someone who isn't a member, at most every
+// 10 s.
+func (m *Mesh) logStranger(from string) {
+	strangerLog.Lock()
+	quiet := time.Since(strangerLog.at) < 10*time.Second
+	if !quiet {
+		strangerLog.at = time.Now()
+	}
+	strangerLog.Unlock()
+	if !quiet {
+		m.opt.Log.Warn("ignoring signals from a non-member", "from", from)
+	}
+}
+
 func (m *Mesh) handleSignal(s *proto.Signal) error {
+	from := s.From
+	if !m.HasMember(from) {
+		m.logStranger(from)
+		return nil
+	}
 	var msg signalMsg
 	if err := json.Unmarshal(s.Data, &msg); err != nil {
 		return err
 	}
-	from := s.From
 	m.mu.Lock()
 	r := m.peers[from]
 	m.mu.Unlock()
@@ -1805,10 +1919,68 @@ func (m *Mesh) flushICE(r *remote) {
 	r.pending = nil
 }
 
-func (m *Mesh) drop(id string) {
+// HasMember reports whether id is currently in the room.
+func (m *Mesh) HasMember(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.members[id]
+}
+
+// emitPeer serializes OnPeer notifications so a stale non-"gone" event from an
+// async callback can't overtake "gone" and re-add a departed member.
+func (m *Mesh) emitPeer(id, name, state string) {
+	if m.opt.OnPeer == nil {
+		return
+	}
+	m.peerCbMu.Lock()
+	defer m.peerCbMu.Unlock()
+	if state != "gone" {
+		m.mu.Lock()
+		member := m.members[id]
+		if name == "" {
+			name = m.names[id]
+		}
+		m.mu.Unlock()
+		if !member {
+			return
+		}
+	}
+	m.opt.OnPeer(id, name, state)
+}
+
+// others is peers without us: a server listing us among the other members
+// would make us connect to and trust ourselves.
+func others(peers []proto.Peer, me string) []proto.Peer {
+	return slices.DeleteFunc(slices.Clone(peers), func(p proto.Peer) bool { return p.PeerID == me })
+}
+
+// keyChangedLocked forgets what we learned of a member under its previous
+// identity key (m.mu held). It reports whether the member is a relay.
+func (m *Mesh) keyChangedLocked(id string) (relay bool) {
+	delete(m.watchingPeer, id)
+	delete(m.rehomingWatch, id)
+	delete(m.origins, id)
+	delete(m.redials, id)
+	return m.isRelayLocked(id)
+}
+
+// keyChanged drops the connection, demand and exchange and sender keys of
+// members whose identity key changed: they must prove the new key before we
+// trust them again. The caller rotates our sender key and tells OnKeyChanged.
+func (m *Mesh) keyChanged(ids []string) {
+	for _, id := range ids {
+		m.dropConn(id)
+		m.forgetDemand(id)
+		if m.crypt != nil {
+			m.cryptForget(id, 0)
+		}
+	}
+}
+
+func (m *Mesh) drop(id string, wasMember bool) {
 	name, had := m.dropConn(id)
-	if (had || name != "") && m.opt.OnPeer != nil {
-		m.opt.OnPeer(id, name, "gone")
+	if had || wasMember || name != "" {
+		m.emitPeer(id, name, "gone")
 	}
 }
 

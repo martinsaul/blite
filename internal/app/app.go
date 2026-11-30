@@ -34,28 +34,32 @@ type App struct {
 	log *slog.Logger
 	bc  ui.Broadcaster
 
-	mu          sync.Mutex
-	nameChosen  bool // the user saved a name; until then it's two random words
-	sess        *session.Session
-	identityErr error // startup failure loading identity.key
-	lastErr     string
-	homeSource  string               // pre-call source choice ("primary", "window:...", "screen", "test", "none")
-	srcInfo     sourceInfo           // what we know of the picked "window:"/"monitor:" source
-	res         media.Resolution     // last chosen share resolution; new sessions keep it
-	mode        media.ContentMode    // last chosen content mode; new sessions keep it
-	shareOpts   session.ShareOptions // outgoing FPS, slow-viewer policy, floor, smaller copy, upload limit
-	audio       audio.Selection      // pre-call shared audio selection
-	presets     []QualityPreset      // the user's own quality presets; kept on disk
-	presetMu    sync.Mutex           // serializes preset changes and their saving
-	srcAudioMu  sync.Mutex           // serializes SetSource and SetAudio: a call's sound follows the last one
-	output      string               // pre-call playback device ("" = default)
-	requirePw   bool                 // pre-call "Require a password" toggle
-	roomPw      string               // pre-call room password
-	e2ee        bool                 // pre-call "Encrypt end to end" toggle; kept on disk
-	portMap     bool                 // "Open a port on my router automatically"; kept on disk
-	sessPortMap bool                 // portMap setting active in the current session
-	autoWatch   bool                 // start watching new remote streams automatically; kept on disk
-	playSounds  bool                 // play notification sounds; kept on disk
+	mu           sync.Mutex
+	nameChosen   bool // the user saved a name; until then it's two random words
+	sess         *session.Session
+	identityErr  error // startup failure loading identity.key
+	lastErr      string
+	lostSeat     *lostSeat            // previous seat whose resume failed; memory only
+	rejoining    bool                 // auto-rejoin retry loop is running
+	rejoinGen    uint64               // bumps on each auto-rejoin loop start or stop
+	rejoinCancel context.CancelFunc   // cancels the active auto-rejoin loop
+	homeSource   string               // pre-call source choice ("primary", "window:...", "screen", "test", "none")
+	srcInfo      sourceInfo           // what we know of the picked "window:"/"monitor:" source
+	res          media.Resolution     // last chosen share resolution; new sessions keep it
+	mode         media.ContentMode    // last chosen content mode; new sessions keep it
+	shareOpts    session.ShareOptions // outgoing FPS, slow-viewer policy, floor, smaller copy, upload limit
+	audio        audio.Selection      // pre-call shared audio selection
+	presets      []QualityPreset      // the user's own quality presets; kept on disk
+	presetMu     sync.Mutex           // serializes preset changes and their saving
+	srcAudioMu   sync.Mutex           // serializes SetSource and SetAudio: a call's sound follows the last one
+	output       string               // pre-call playback device ("" = default)
+	requirePw    bool                 // pre-call "Require a password" toggle
+	roomPw       string               // pre-call room password
+	e2ee         bool                 // pre-call "Encrypt end to end" toggle; kept on disk
+	portMap      bool                 // "Open a port on my router automatically"; kept on disk
+	sessPortMap  bool                 // portMap setting active in the current session
+	autoWatch    bool                 // start watching new remote streams automatically; kept on disk
+	playSounds   bool                 // play notification sounds; kept on disk
 	// hideChangelog: don't show what changed after an update; kept on disk.
 	hideChangelog bool
 	crashAnswer   func(ctx context.Context, send bool) error
@@ -101,6 +105,22 @@ type App struct {
 	// such links are refused.
 	ConfirmServer func(host string) bool
 }
+
+// lostSeat remembers the last seat whose signaling resume failed so the next
+// join to the same room on the same server can ask the server to remove it.
+// Kept in memory only.
+type lostSeat struct {
+	server string
+	room   string // normalized room code
+	seat   proto.ReplaceSeat
+}
+
+// Auto-rejoin backoff schedule and total window after a lost session.
+// Overridden in tests.
+var (
+	rejoinBackoff = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second, 30 * time.Second}
+	rejoinWindow  = 5 * time.Minute
+)
 
 // ErrUpdateRequired: the installed build is below the update channel's
 // minimum, so no new sessions until it's updated.
@@ -199,7 +219,10 @@ type UIState struct {
 	Session *session.State `json:"session"`
 	Share   ShareConfig    `json:"share"`
 	Error   string         `json:"error,omitempty"`
-	Version string         `json:"version"` // our build, e.g. "0.1.0 (57) linux"
+	// Reconnecting: the session dropped and the app is automatically trying to
+	// rejoin it.
+	Reconnecting bool   `json:"reconnecting,omitempty"`
+	Version      string `json:"version"` // our build, e.g. "0.1.0 (57) linux"
 	// Name and Tag: who we are (name#tag), also outside a session.
 	Name string `json:"name"`
 	// NameChosen: the user saved a name. Until then Name is two random
@@ -251,7 +274,7 @@ type Reach struct {
 // State implements ui.Backend.
 func (a *App) State() any {
 	a.mu.Lock()
-	s, e, idErr, autoWatch, playSounds, hideChangelog := a.sess, a.lastErr, a.identityErr, a.autoWatch, a.playSounds, a.hideChangelog
+	s, e, idErr, rejoining, autoWatch, playSounds, hideChangelog := a.sess, a.lastErr, a.identityErr, a.rejoining, a.autoWatch, a.playSounds, a.hideChangelog
 	crashPending := a.crashPending
 	if e == "" && idErr != nil {
 		e = idErr.Error()
@@ -297,7 +320,7 @@ func (a *App) State() any {
 	recent := a.recentStateLocked()
 	a.mu.Unlock()
 	disk := loadSettings()
-	st := UIState{Share: share, Error: e, Version: a.cfg.Client.Label(), Name: a.cfgName(), NameChosen: a.isNameChosen(), AutoWatch: autoWatch, PlaySounds: playSounds, VoiceInSystem: audio.IncludeVoice(), HideChangelog: hideChangelog, AnonymizeLogs: anonymizeLogs(disk), CrashReports: normalizeCrashReports(disk.CrashReports), CrashReport: crashPending, Discord: dc, Servers: servers, Recent: recent}
+	st := UIState{Share: share, Error: e, Reconnecting: rejoining && s == nil, Version: a.cfg.Client.Label(), Name: a.cfgName(), NameChosen: a.isNameChosen(), AutoWatch: autoWatch, PlaySounds: playSounds, VoiceInSystem: audio.IncludeVoice(), HideChangelog: hideChangelog, AnonymizeLogs: anonymizeLogs(disk), CrashReports: normalizeCrashReports(disk.CrashReports), CrashReport: crashPending, Discord: dc, Servers: servers, Recent: recent}
 	if a.cfg.Client != nil {
 		st.Build = a.cfg.Client.Build
 	}
@@ -581,7 +604,8 @@ func (a *App) adoptAs(s *session.Session, src media.SourceKind) {
 	a.recordRecent(rj.Server, rj.Room, rj.Password, rj.Encrypted)
 	s.OnChange(a.bc.Notify)
 	a.mu.Lock()
-	a.sess, a.lastErr = s, ""
+	a.stopRejoinLocked()
+	a.sess, a.lastErr, a.lostSeat = s, "", nil
 	if a.cfg.Port != nil {
 		a.sessPortMap = a.cfg.Port.Mapping()
 	} else {
@@ -608,18 +632,39 @@ func (a *App) adoptAs(s *session.Session, src media.SourceKind) {
 	}
 	go func() {
 		<-s.Done()
+		rj := s.Rejoin()
 		a.mu.Lock()
-		lost := false
+		var (
+			rejoinCtx  context.Context
+			rejoinGen  uint64
+			slotLost   bool
+			resumeLost bool
+		)
 		if a.sess == s {
 			a.sess = nil
-			if r := s.EndReason(); r != "" {
+			if rj.Replaces != nil {
+				a.lostSeat = &lostSeat{
+					server: a.effectiveServerLocked(rj.Server),
+					room:   normalizeRecentCode(rj.Room),
+					seat:   *rj.Replaces,
+				}
+			}
+			slotLost = s.SlotLost()
+			resumeLost = s.ResumeLost()
+			if slotLost || resumeLost {
+				a.stopRejoinLocked()
+				a.rejoinGen++
+				rejoinGen = a.rejoinGen
+				a.lastErr = ""
+				a.rejoining = true
+				rejoinCtx, a.rejoinCancel = context.WithCancel(context.Background())
+			} else if r := s.EndReason(); r != "" {
 				a.lastErr = r
 			}
-			lost = s.SlotLost()
 		}
 		a.mu.Unlock()
-		if lost {
-			a.rejoinLost(s.Rejoin())
+		if slotLost || resumeLost {
+			a.rejoinLost(rejoinCtx, rejoinGen, rj, slotLost)
 			return
 		}
 		a.applyPortMapIfIdle()
@@ -636,41 +681,169 @@ func (a *App) adoptAs(s *session.Session, src media.SourceKind) {
 	a.bc.Notify()
 }
 
-// rejoinLost joins the room again, once, after the server lost our slot
-// (session.SlotLost): a restart of the server we resumed on, or a
-// failover that put us on another server. It is a fresh join, as after an
-// in-call update: new peer ID and connections, same room, password,
-// source and audio. If it fails, the session's end reason stays.
-func (a *App) rejoinLost(rj session.Rejoin) {
-	a.log.Info("the server lost our slot; rejoining the room")
+func (a *App) stopRejoinLocked() {
+	if a.rejoinCancel != nil {
+		a.rejoinCancel()
+		a.rejoinCancel = nil
+	}
+	a.rejoinGen++
+	a.rejoining = false
+}
+
+func (a *App) effectiveServerLocked(server string) string {
+	if server == "" {
+		return a.cfg.Server
+	}
+	return server
+}
+
+// replacesForLocked returns our remembered lost seat if it matches (server,
+// code); otherwise clears it because the user is joining another room.
+func (a *App) replacesForLocked(server, code string) *proto.ReplaceSeat {
+	ls := a.lostSeat
+	if ls == nil {
+		return nil
+	}
+	code = normalizeRecentCode(code)
+	srv := a.effectiveServerLocked(server)
+	if ls.room == code && sameRecentServer(ls.server, srv) {
+		cp := ls.seat
+		return &cp
+	}
+	a.lostSeat = nil
+	return nil
+}
+
+func rejoinDelay(i int) time.Duration {
+	if len(rejoinBackoff) == 0 {
+		return 2 * time.Second
+	}
+	if i >= len(rejoinBackoff) {
+		return rejoinBackoff[len(rejoinBackoff)-1]
+	}
+	return rejoinBackoff[i]
+}
+
+// rejoinFatal reports whether err means we cannot come back to the room, so
+// automatic rejoin retries should stop immediately.
+func rejoinFatal(err error) bool {
+	if errors.Is(err, session.ErrE2EEDowngrade) || errors.Is(err, pin.ErrUnpinned) || errors.Is(err, ErrUpdateRequired) {
+		return true
+	}
+	var se sigclient.ServerError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch string(se) {
+	case proto.ErrBanned, proto.ErrBadPassword, proto.ErrNoRoom, proto.ErrUpdateRequired, proto.ErrBadRequest:
+		return true
+	}
+	return false
+}
+
+// rejoinLost rejoins the room automatically after a lost slot
+// (session.SlotLost) or a non-server signaling resume failure
+// (session.ResumeLost). It retries with backoff for up to rejoinWindow while
+// the app stays idle, sending Replaces on each attempt, and stops immediately
+// on terminal server errors or if the user starts/joins anything or quits.
+func (a *App) rejoinLost(rctx context.Context, gen uint64, rj session.Rejoin, slotLost bool) {
+	defer func() {
+		a.mu.Lock()
+		if a.rejoinGen == gen {
+			a.stopRejoinLocked()
+		}
+		a.mu.Unlock()
+	}()
+	if slotLost {
+		a.log.Info("the server lost our slot; rejoining the room")
+	} else {
+		a.log.Info("signaling resume failed; retrying join")
+	}
 	a.bc.Notify()
-	if a.busy() {
-		return // the user started another session meanwhile
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	a.syncPortMapForNextSession()
-	cfg := a.config()
-	if rj.Server != "" {
-		cfg.Server = rj.Server
-	}
-	cfg.E2EE = rj.Encrypted
-	s, err := session.Join(ctx, cfg, rj.Room, rj.Password)
-	if err != nil {
-		a.log.Warn("rejoin after a lost slot", "err", err)
-		a.setErr("lost the connection to the room, and could not rejoin: " + friendly(err).Error())
-		a.applyPortMapIfIdle()
-		return
+
+	deadline := time.Now().Add(rejoinWindow)
+	var (
+		lastErr error
+		fatal   bool
+	)
+	for attempt := 1; ; attempt++ {
+		if rctx.Err() != nil || a.busy() {
+			return
+		}
+		if a.Updates.Mandatory() {
+			lastErr, fatal = ErrUpdateRequired, true
+			break
+		}
+		a.log.Info("rejoin attempt", "attempt", attempt)
+		a.syncPortMapForNextSession()
+		cfg := a.config()
+		if rj.Server != "" {
+			cfg.Server = rj.Server
+		}
+		cfg.E2EE = rj.Encrypted
+		a.mu.Lock()
+		if rctx.Err() != nil || a.sess != nil {
+			a.mu.Unlock()
+			return
+		}
+		cfg.Replaces = a.replacesForLocked(cfg.Server, rj.Room)
+		a.mu.Unlock()
+
+		actx, cancel := context.WithTimeout(rctx, 20*time.Second)
+		s, err := session.Join(actx, cfg, rj.Room, rj.Password)
+		cancel()
+		if err == nil {
+			a.mu.Lock()
+			stop := a.sess != nil || rctx.Err() != nil
+			a.mu.Unlock()
+			if stop {
+				s.Close()
+				return
+			}
+			a.adoptAs(s, rj.Source)
+			a.log.Info("rejoined the room", "attempt", attempt)
+			return
+		}
+		if rctx.Err() != nil || a.busy() {
+			return
+		}
+		lastErr = err
+		a.log.Warn("rejoin attempt failed", "attempt", attempt, "err", err)
+		if rejoinFatal(err) {
+			fatal = true
+			a.mu.Lock()
+			if a.rejoinGen == gen {
+				a.lostSeat = nil
+			}
+			a.mu.Unlock()
+			break
+		}
+		wait := rejoinDelay(attempt - 1)
+		if time.Now().Add(wait).After(deadline) {
+			break
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-rctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
 	}
 	a.mu.Lock()
-	busy := a.sess != nil
-	a.mu.Unlock()
-	if busy { // the user was quicker
-		s.Close()
+	if a.rejoinGen != gen || a.sess != nil {
+		a.mu.Unlock()
 		return
 	}
-	a.adoptAs(s, rj.Source)
-	a.log.Info("rejoined the room after a lost slot")
+	a.stopRejoinLocked()
+	if fatal {
+		a.lastErr = friendly(lastErr).Error()
+	} else {
+		a.lastErr = "lost the connection to the room, and could not rejoin: " + friendly(lastErr).Error()
+	}
+	a.mu.Unlock()
+	a.applyPortMapIfIdle()
+	a.bc.Notify()
 }
 
 func (a *App) setErr(e string) {
@@ -731,6 +904,9 @@ func (a *App) createRaw(ctx context.Context, password string, e2ee bool, channel
 	defer cancel()
 	a.syncPortMapForNextSession()
 	a.mu.Lock()
+	wasRejoining := a.rejoining
+	a.stopRejoinLocked()
+	a.lostSeat = nil
 	cfg := a.cfg
 	on := a.autoWatch
 	ps := a.playSounds
@@ -738,6 +914,9 @@ func (a *App) createRaw(ctx context.Context, password string, e2ee bool, channel
 	cfg.PlaySounds = &ps
 	cfg.Server = a.selectedLocked()
 	a.mu.Unlock()
+	if wasRejoining {
+		a.bc.Notify()
+	}
 	cfg.E2EE, cfg.Channel = e2ee, channel
 	s, err := session.Create(ctx, cfg, password)
 	if err != nil {
@@ -794,6 +973,14 @@ func (a *App) joinRaw(ctx context.Context, server, code, pw string, e2ee bool, s
 	cfg := a.config()
 	cfg.Server = server
 	cfg.E2EE = e2ee
+	a.mu.Lock()
+	wasRejoining := a.rejoining
+	a.stopRejoinLocked()
+	cfg.Replaces = a.replacesForLocked(server, code)
+	a.mu.Unlock()
+	if wasRejoining {
+		a.bc.Notify()
+	}
 	s, err := session.Join(ctx, cfg, code, pw)
 	if err != nil {
 		return err
@@ -810,6 +997,7 @@ func isProtoErr(err error, code string) bool {
 // Leave implements ui.Backend.
 func (a *App) Leave() {
 	a.mu.Lock()
+	a.stopRejoinLocked()
 	s := a.sess
 	a.sess = nil
 	a.mu.Unlock()
@@ -1157,11 +1345,16 @@ func (a *App) Transfer(id string) error {
 
 // Kick implements ui.Backend.
 func (a *App) Kick(id string, ban bool) error {
+	a.log.Info("kick", "peer", id, "ban", ban)
 	s, err := a.current()
 	if err != nil {
 		return err
 	}
-	return s.Kick(id, ban)
+	if err := s.Kick(id, ban); err != nil {
+		a.log.Warn("kick failed", "peer", id, "ban", ban, "err", err)
+		return err
+	}
+	return nil
 }
 
 // CheckUpdate implements ui.Backend: check now (also runs on a timer).
@@ -1203,6 +1396,7 @@ func (a *App) InstallUpdate(ctx context.Context) error {
 // saying we update.
 func (a *App) leaveForUpdate() (inCall bool) {
 	a.mu.Lock()
+	a.stopRejoinLocked()
 	s := a.sess
 	a.sess = nil
 	a.mu.Unlock()

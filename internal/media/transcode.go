@@ -18,6 +18,7 @@ func IsHardware(factory string) bool { return factory != "" && factory != "x264e
 type Transcoder struct {
 	*VideoSource
 	in      *gst.Element
+	lag     lagGuard
 	Encoder string
 }
 
@@ -54,9 +55,7 @@ func StartTranscoder(heights []int, encoderForce string, onAU func(layer int, au
 
 func startTranscoder(ids []int, enc encoder, onAU func(layer int, au AccessUnit)) (*Transcoder, error) {
 	all := LayersFor(Res2160, ModeDesktop, []int{1080, 720, 540})
-	branches := []string{"appsrc name=in is-live=true format=time do-timestamp=true " +
-		"caps=video/x-h264,stream-format=byte-stream,alignment=au ! " +
-		"h264parse ! decodebin ! videoconvert ! videorate ! video/x-raw,format=" + enc.format() + ",framerate=30/1 ! tee name=t"}
+	branches := []string{videoIn + " ! h264parse ! decodebin ! videoconvert ! videorate ! video/x-raw,format=" + enc.format() + ",framerate=30/1 ! tee name=t"}
 	layers := make([]Layer, NumLayers)
 	for _, id := range ids {
 		l := all[id]
@@ -115,15 +114,16 @@ func startTranscoder(ids []int, enc encoder, onAU func(layer int, au AccessUnit)
 		return nil, err
 	case <-time.After(300 * time.Millisecond):
 	}
-	return &Transcoder{VideoSource: vs, in: in}, nil
+	return &Transcoder{VideoSource: vs, in: in, lag: lagGuard{max: videoLagMax, what: "transcoder"}}, nil
 }
 
-// Push hands one Annex-B access unit of the origin's top stream to the decoder.
-func (t *Transcoder) Push(au []byte) {
+// Push hands one Annex-B access unit of the origin's top stream to the
+// decoder. False: it was dropped, as Player.Push.
+func (t *Transcoder) Push(au []byte) bool {
 	t.life.RLock()
 	defer t.life.RUnlock()
 	if t.stopped() {
-		return
+		return true
 	}
-	t.in.Push(au)
+	return t.lag.push(t.in, au)
 }

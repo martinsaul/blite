@@ -144,12 +144,13 @@ The full guide, with upload sizing, a systemd unit and troubleshooting:
   behind strict NAT. As in any peer-to-peer app, people in a session learn
   each other's IP addresses.
 - Send feedback and logs from the **?** menu. After a crash or unclean exit,
-  the app automatically sends the tail of that log on the next start
-  (including your name and tag, unless you chose **Anonymize** when sending
-  logs). Room passwords are redacted from the log before it's written and from
-  everything the app uploads. On Windows, a crash guard runs Bellion Share
-  and keeps small crash dumps locally (never uploaded; no full memory, at most
-  two, for up to 14 days).
+  the app asks on the next start before sending the tail of that log (you can
+  also switch to always or never in Settings > Crash reports; headless runs
+  skip it when set to ask). Reports are anonymized by default (unless you
+  untick **Anonymize** when sending logs). Room passwords are redacted from the
+  log before it's written and from everything the app uploads. On Windows, a
+  crash guard runs Bellion Share and keeps small crash dumps locally (never
+  uploaded; no full memory, at most two, for up to 14 days).
 - Release binaries are built on GitHub Actions
   ([`.github/workflows/release.yml`](.github/workflows/release.yml)) with build
   provenance attestations. Verify any release file with

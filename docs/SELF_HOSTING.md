@@ -58,6 +58,7 @@ idle timeouts above 30 s; the server pings every 30 s.
 | `BLITE_MIN_COMPATIBLE_BUILD` | `0` | Refuse clients below this build |
 | `BLITE_MIN_RECOMMENDED_BUILD` | `0` | Ask clients below this build to update |
 | `BLITE_SITE_ALIASES` | unset | Other host names of this server (comma-separated); their web pages redirect to the main site |
+| `BLITE_PUBLIC_HOSTS` | unset | Extra host names (`host` or `host:port`, comma-separated) accepted when verifying client identity proofs, in addition to the request's `Host` header (only needed if your reverse proxy rewrites `Host`) |
 | `BLITE_UPDATE_URL` | unset | Update server the download page reads releases from (no download page when unset) |
 | `BLITE_DOWNLOAD_CHANNEL` | `beta` | Release channel the download page offers |
 | `BLITE_ANDROID_MANIFEST` | `https://bellion.app/download/android.json` | The Android APK manifest the download page offers (`/download/android`); `off` = none |

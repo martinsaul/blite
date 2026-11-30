@@ -136,6 +136,12 @@ type AudioPlayer struct {
 	meter   *gst.Meter   // the decoded audio, before our volume (nil if unavailable or stopped)
 }
 
+// audioIn is the appsrc a received Opus stream enters a decoder by. A
+// decoder that falls behind loses the oldest frames (opusdec conceals the
+// gap) instead of queuing them without end.
+const audioIn = "appsrc name=ain is-live=true format=time do-timestamp=true max-buffers=10 leaky-type=downstream " +
+	"caps=audio/x-opus,rate=48000,channels=2,channel-mapping-family=0"
+
 // StartAudioPlayer plays on sink (a GStreamer sink description, e.g. from
 // audio.PlaybackSink). sink == "count" decodes into an appsink (tests).
 func StartAudioPlayer(sink string) (*AudioPlayer, error) {
@@ -143,9 +149,7 @@ func StartAudioPlayer(sink string) (*AudioPlayer, error) {
 	if sink == "count" {
 		out = "appsink name=pcm sync=false max-buffers=4 drop=true"
 	}
-	desc := "appsrc name=ain is-live=true format=time do-timestamp=true " +
-		"caps=audio/x-opus,rate=48000,channels=2,channel-mapping-family=0 ! " +
-		"opusdec name=adec plc=true ! audioconvert name=aconv ! volume name=vol ! audioresample ! queue max-size-time=200000000 leaky=downstream ! " + out
+	desc := audioIn + " ! opusdec name=adec plc=true ! audioconvert name=aconv ! volume name=vol ! audioresample ! queue max-size-time=200000000 leaky=downstream ! " + out
 	p, err := launch(desc)
 	if err != nil {
 		return nil, err

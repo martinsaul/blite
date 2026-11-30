@@ -27,6 +27,7 @@ import (
 	"blite/internal/proto"
 	"blite/internal/server"
 	"blite/internal/session"
+	"blite/internal/sigclient"
 )
 
 func tempResume(t *testing.T) string {
@@ -385,5 +386,364 @@ func TestE2EEDowngradeEnforcedAcrossJoinRejoinAndResume(t *testing.T) {
 	}
 	if a2.State().(UIState).Session != nil {
 		t.Fatal("alice resumed into downgraded session")
+	}
+}
+
+// toggleProxy forwards WebSockets to upWS, can block new connections, and can
+// drop client-facing sockets while keeping upstream origin sockets open (the
+// proxy-kept stale-seat scenario).
+type toggleProxy struct {
+	ts        *httptest.Server
+	ws        string
+	block     atomic.Bool
+	mu        sync.Mutex
+	downSocks []net.Conn
+	holdUp    []func()
+}
+
+func newToggleProxy(t *testing.T, upWS string) *toggleProxy {
+	t.Helper()
+	p := &toggleProxy{}
+	p.ts = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p.block.Load() {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+			return
+		}
+		down, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer down.CloseNow()
+		up, _, err := websocket.Dial(r.Context(), upWS, nil)
+		if err != nil {
+			return
+		}
+		releaseUp := make(chan struct{})
+		var once sync.Once
+		rel := func() { once.Do(func() { close(releaseUp) }) }
+		p.mu.Lock()
+		p.holdUp = append(p.holdUp, rel)
+		p.mu.Unlock()
+		defer func() {
+			<-releaseUp
+			up.CloseNow()
+		}()
+		go func() {
+			for {
+				typ, b, err := down.Read(context.Background())
+				if err != nil {
+					return
+				}
+				if up.Write(context.Background(), typ, b) != nil {
+					return
+				}
+			}
+		}()
+		for {
+			typ, b, err := up.Read(context.Background())
+			if err != nil {
+				return
+			}
+			if down.Write(context.Background(), typ, b) != nil {
+				return
+			}
+		}
+	}))
+	p.ts.Config.ConnState = func(c net.Conn, st http.ConnState) {
+		if st == http.StateHijacked {
+			p.mu.Lock()
+			p.downSocks = append(p.downSocks, c)
+			p.mu.Unlock()
+		}
+	}
+	p.ts.Start()
+	p.ws = "ws" + strings.TrimPrefix(p.ts.URL, "http") + "/ws"
+	t.Cleanup(func() {
+		p.mu.Lock()
+		for _, fn := range p.holdUp {
+			fn()
+		}
+		p.mu.Unlock()
+		p.ts.Close()
+	})
+	return p
+}
+
+func (p *toggleProxy) dropDownstream() {
+	p.mu.Lock()
+	socks := append([]net.Conn(nil), p.downSocks...)
+	p.downSocks = nil
+	p.mu.Unlock()
+	for _, c := range socks {
+		c.Close()
+	}
+}
+
+func fastRejoinTimers(t *testing.T, resWin time.Duration, backoff []time.Duration, win time.Duration) {
+	t.Helper()
+	oldRes := sigclient.ResumeWindow
+	oldBackoff := rejoinBackoff
+	oldWin := rejoinWindow
+	sigclient.ResumeWindow = resWin
+	rejoinBackoff = backoff
+	rejoinWindow = win
+	t.Cleanup(func() {
+		sigclient.ResumeWindow = oldRes
+		rejoinBackoff = oldBackoff
+		rejoinWindow = oldWin
+	})
+}
+
+// When signaling is lost and resume fails for a network reason, the app enters
+// reconnecting state (not an error), retries with backoff using Replaces, and
+// replaces the stale still-online seat once connectivity returns.
+func TestNetworkResumeFailureAutoRejoinsAndReplacesSeat(t *testing.T) {
+	tempServers(t)
+	tempRecent(t)
+	tempResume(t)
+	fastRejoinTimers(t, 250*time.Millisecond, []time.Duration{30 * time.Millisecond, 50 * time.Millisecond}, 10*time.Second)
+
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := server.New(server.Config{Log: quiet})
+	upTS := httptest.NewServer(srv)
+	defer upTS.Close()
+	upWS := "ws" + strings.TrimPrefix(upTS.URL, "http") + "/ws"
+	proxy := newToggleProxy(t, upWS)
+
+	mk := func(ws, name string) *App {
+		a := New(session.Config{Server: ws, Name: name, View: media.ViewCount, Log: quiet}, media.SourceKind("none"))
+		a.ConfirmServer = func(string) bool { return true }
+		return a
+	}
+	a, b := mk(upWS, "alice"), mk(proxy.ws, "bob")
+	defer a.Shutdown()
+	defer b.Shutdown()
+
+	ctx := context.Background()
+	if err := a.Create(ctx, "", false); err != nil {
+		t.Fatal(err)
+	}
+	stA := a.State().(UIState).Session
+	code := strings.ReplaceAll(stA.Room, "-", "")
+	if err := b.join(ctx, proxy.ws, code, stA.Password, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetSource("test"); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil := func(what string, ok func() bool) {
+		t.Helper()
+		for end := time.Now().Add(15 * time.Second); !ok(); time.Sleep(25 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal("timed out: " + what)
+			}
+		}
+	}
+	var oldBobID string
+	waitUntil("alice sees bob", func() bool {
+		ms := a.State().(UIState).Session.Members
+		if len(ms) == 1 && ms[0].Name == "bob" {
+			oldBobID = ms[0].ID
+			return true
+		}
+		return false
+	})
+
+	// Simulate ISP drop: block proxy and close bob's downstream socket while
+	// keeping his upstream server socket open.
+	proxy.block.Store(true)
+	proxy.dropDownstream()
+
+	// After ResumeWindow expires, bob enters auto-rejoin retries: UI reads as
+	// reconnecting, NOT an error.
+	waitUntil("bob enters auto-rejoin reconnecting state", func() bool {
+		ui := b.State().(UIState)
+		return ui.Session == nil && ui.Reconnecting && ui.Error == ""
+	})
+	// Let a couple of retry attempts fail while offline; still reconnecting, no error.
+	time.Sleep(120 * time.Millisecond)
+	if ui := b.State().(UIState); ui.Session != nil || !ui.Reconnecting || ui.Error != "" {
+		t.Fatalf("while offline: session=%v reconnecting=%v err=%q", ui.Session != nil, ui.Reconnecting, ui.Error)
+	}
+
+	// Connectivity returns: auto-rejoin succeeds, replaces stale seat, clears
+	// lostSeat and Reconnecting, and restores source.
+	proxy.block.Store(false)
+	waitUntil("bob rejoins and replaces stale seat", func() bool {
+		ui := b.State().(UIState)
+		if ui.Session == nil || ui.Reconnecting || ui.Error != "" || ui.Session.Source != "test" {
+			return false
+		}
+		ms := a.State().(UIState).Session.Members
+		return len(ms) == 1 && ms[0].ID != oldBobID && ms[0].Name == "bob"
+	})
+	b.mu.Lock()
+	ls := b.lostSeat
+	b.mu.Unlock()
+	if ls != nil {
+		t.Fatalf("lostSeat not cleared after rejoin: %+v", ls)
+	}
+}
+
+// Terminal server errors (e.g. room gone) end auto-rejoin retries immediately
+// with the existing friendly error message.
+func TestAutoRejoinStopsOnFatalServerError(t *testing.T) {
+	tempServers(t)
+	tempRecent(t)
+	tempResume(t)
+	fastRejoinTimers(t, 200*time.Millisecond, []time.Duration{20 * time.Millisecond}, 5*time.Second)
+
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := server.New(server.Config{Log: quiet})
+	srv.Rooms().EmptyGrace = 0
+	upTS := httptest.NewServer(srv)
+	defer upTS.Close()
+	upWS := "ws" + strings.TrimPrefix(upTS.URL, "http") + "/ws"
+	proxy := newToggleProxy(t, upWS)
+
+	a := New(session.Config{Server: proxy.ws, Name: "alice", View: media.ViewCount, Log: quiet}, media.SourceKind("none"))
+	defer a.Shutdown()
+	if err := a.Create(context.Background(), "", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Block proxy, drop alice, and delete the room on the server while offline.
+	proxy.block.Store(true)
+	proxy.dropDownstream()
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		ui := a.State().(UIState)
+		if ui.Session == nil && ui.Reconnecting {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("timed out waiting for reconnecting state")
+		}
+	}
+	srv.Rooms().Reset()
+	proxy.block.Store(false)
+
+	want := serverMessages[proto.ErrNoRoom]
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		ui := a.State().(UIState)
+		if !ui.Reconnecting && ui.Error == want {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("did not stop on ErrNoRoom: reconnecting=%v err=%q want=%q", ui.Reconnecting, ui.Error, want)
+		}
+	}
+}
+
+// Starting a new session or quitting stops auto-rejoin retries immediately, and
+// joining another room clears the remembered lost seat.
+func TestAutoRejoinStopsOnUserActionAndManualJoinReplaces(t *testing.T) {
+	tempServers(t)
+	tempRecent(t)
+	tempResume(t)
+	fastRejoinTimers(t, 200*time.Millisecond, []time.Duration{200 * time.Millisecond}, 100*time.Millisecond)
+
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := server.New(server.Config{Log: quiet})
+	upTS := httptest.NewServer(srv)
+	defer upTS.Close()
+	upWS := "ws" + strings.TrimPrefix(upTS.URL, "http") + "/ws"
+	proxy := newToggleProxy(t, upWS)
+
+	mk := func(ws, name string) *App {
+		a := New(session.Config{Server: ws, Name: name, View: media.ViewCount, Log: quiet}, media.SourceKind("none"))
+		a.ConfirmServer = func(string) bool { return true }
+		return a
+	}
+	a, b := mk(upWS, "alice"), mk(proxy.ws, "bob")
+	defer a.Shutdown()
+	defer b.Shutdown()
+
+	ctx := context.Background()
+	if err := a.Create(ctx, "", false); err != nil {
+		t.Fatal(err)
+	}
+	stA := a.State().(UIState).Session
+	code := strings.ReplaceAll(stA.Room, "-", "")
+	if err := b.join(ctx, proxy.ws, code, stA.Password, false); err != nil {
+		t.Fatal(err)
+	}
+	var oldBobID string
+	for end := time.Now().Add(5 * time.Second); oldBobID == ""; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("alice never saw bob")
+		}
+		if ms := a.State().(UIState).Session.Members; len(ms) == 1 {
+			oldBobID = ms[0].ID
+		}
+	}
+
+	// Drop bob while proxy is blocked; auto-rejoin window is short (100ms) so
+	// it gives up, keeping lostSeat in memory for a later manual join.
+	proxy.block.Store(true)
+	proxy.dropDownstream()
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		ui := b.State().(UIState)
+		if ui.Session == nil && !ui.Reconnecting && ui.Error != "" {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("auto-rejoin did not time out: %+v", ui)
+		}
+	}
+	b.mu.Lock()
+	ls := b.lostSeat
+	b.mu.Unlock()
+	if ls == nil || ls.seat.PeerID != oldBobID {
+		t.Fatalf("lostSeat = %+v, want peer %q", ls, oldBobID)
+	}
+
+	// Manual join to the SAME room uses lostSeat and replaces the stale seat.
+	proxy.block.Store(false)
+	if err := b.join(ctx, proxy.ws, code, stA.Password, false); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		ms := a.State().(UIState).Session.Members
+		if len(ms) == 1 && ms[0].ID != oldBobID {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("manual join did not replace stale seat: members=%+v old=%q", ms, oldBobID)
+		}
+	}
+
+	// Now test stopping retries via Create (another room clears lostSeat).
+	// No rejoinLost goroutine is running while b is in a live session, so
+	// updating rejoinBackoff/rejoinWindow here is race-free; ResumeWindow stays
+	// at 200ms.
+	rejoinBackoff = []time.Duration{50 * time.Millisecond}
+	rejoinWindow = 10 * time.Second
+	proxy.block.Store(true)
+	proxy.dropDownstream()
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		ui := b.State().(UIState)
+		if ui.Session == nil && ui.Reconnecting {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("bob did not enter reconnecting")
+		}
+	}
+	// User creates a new room on the direct server -> stops retries and clears lostSeat.
+	b.mu.Lock()
+	b.cfg.Server = upWS
+	b.mu.Unlock()
+	if err := b.Create(ctx, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if ui := b.State().(UIState); ui.Session == nil || ui.Reconnecting {
+		t.Fatalf("after Create: session=%v reconnecting=%v", ui.Session != nil, ui.Reconnecting)
+	}
+	b.mu.Lock()
+	ls = b.lostSeat
+	b.mu.Unlock()
+	if ls != nil {
+		t.Fatalf("lostSeat not cleared on Create: %+v", ls)
 	}
 }

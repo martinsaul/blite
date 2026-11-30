@@ -599,3 +599,78 @@ func TestCrashReportsSettingAndAnswer(t *testing.T) {
 		t.Fatalf("after DontSend+auto: answered=%v mode=%q", answered, CrashReports())
 	}
 }
+
+func TestKickLogsAndSurfacesErrors(t *testing.T) {
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ts := httptest.NewServer(server.New(server.Config{Log: quiet}))
+	defer ts.Close()
+	ws := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	var ownerBuf, guestBuf syncBuffer
+	ownerLog := slog.New(slog.NewTextHandler(&ownerBuf, nil))
+	guestLog := slog.New(slog.NewTextHandler(&guestBuf, nil))
+
+	a := New(session.Config{Server: ws, Name: "alice", View: "none", Log: ownerLog}, "none")
+	b := New(session.Config{Server: ws, Name: "bob", View: "none", Log: guestLog}, "none")
+	defer a.Shutdown()
+	defer b.Shutdown()
+
+	// Kick outside a session fails and still logs the attempt.
+	if err := a.Kick("p0", false); err == nil {
+		t.Fatal("Kick outside a session succeeded")
+	}
+	if !strings.Contains(ownerBuf.String(), "msg=kick peer=p0 ban=false") {
+		t.Fatalf("owner log missing kick outside session: %q", ownerBuf.String())
+	}
+
+	ctx := context.Background()
+	if err := a.Create(ctx, "", true); err != nil {
+		t.Fatal(err)
+	}
+	link := a.State().(UIState).Session.Link
+	if err := b.JoinLink(ctx, link); err != nil {
+		t.Fatal(err)
+	}
+
+	var bobID, aliceID string
+	deadline := time.Now().Add(10 * time.Second)
+	for bobID == "" || aliceID == "" {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for members: bobID=%q aliceID=%q", bobID, aliceID)
+		}
+		for _, m := range a.State().(UIState).Session.Members {
+			if m.Name == "bob" && m.State == "connected" {
+				bobID = m.ID
+			}
+		}
+		for _, m := range b.State().(UIState).Session.Members {
+			if m.Name == "alice" && m.State == "connected" {
+				aliceID = m.ID
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Non-owner kick returns an error and logs the attempt and failure.
+	if err := b.Kick(aliceID, false); err == nil || !strings.Contains(err.Error(), "only the room's owner") {
+		t.Fatalf("non-owner kick err = %v", err)
+	}
+	if got := guestBuf.String(); !strings.Contains(got, "msg=kick peer="+aliceID+" ban=false") || !strings.Contains(got, "msg=\"kick failed\"") {
+		t.Fatalf("guest log = %q", got)
+	}
+
+	// Owner kick succeeds, logs, and removes bob from owner's UIState.
+	if err := a.Kick(bobID, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ownerBuf.String(), "msg=kick peer="+bobID+" ban=true") {
+		t.Fatalf("owner log missing kick: %q", ownerBuf.String())
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for len(a.State().(UIState).Session.Members) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("bob stayed in owner state: %+v", a.State().(UIState).Session.Members)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}

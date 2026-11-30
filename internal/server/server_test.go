@@ -999,3 +999,425 @@ func TestRunSweepsAllLimiters(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestJoinReplacesSeat(t *testing.T) {
+	_, url := newTestServer(t)
+	a1 := dial(t, url)
+	a1.send(proto.Create{T: proto.TCreate, Password: pw, Name: "alice", IDKey: "ka"})
+	wa := a1.expect(proto.TWelcome)
+	if wa["heartbeat"] != true {
+		t.Fatalf("welcome missing heartbeat=true: %v", wa)
+	}
+	roomCode := wa["room"].(string)
+	oldID := wa["peerId"].(string)
+	oldTok := wa["resume"].(string)
+
+	b := dial(t, url)
+	b.send(proto.Join{T: proto.TJoin, Room: roomCode, Password: pw, Name: "bob", IDKey: "kb"})
+	wb := b.expect(proto.TWelcome)
+	a1.expect(proto.TPeerJoined)
+
+	// Alice joins again with Replaces while her first socket is still open.
+	a2 := dial(t, url)
+	a2.send(proto.Join{
+		T: proto.TJoin, Room: roomCode, Password: pw, Name: "alice", IDKey: "ka",
+		Replaces: &proto.ReplaceSeat{PeerID: oldID, Token: oldTok},
+	})
+	wa2 := a2.expect(proto.TWelcome)
+	newID := wa2["peerId"].(string)
+	if newID == oldID {
+		t.Fatal("new seat kept old peer ID")
+	}
+	if wa2["owner"] != newID {
+		t.Fatalf("new alice owner = %v, want %q", wa2["owner"], newID)
+	}
+	peers := wa2["peers"].([]any)
+	if len(peers) != 1 || peers[0].(map[string]any)["peerId"] != wb["peerId"] {
+		t.Fatalf("new alice peers = %v, want only bob", peers)
+	}
+
+	if pl := b.expect(proto.TPeerLeft); pl["peerId"] != oldID {
+		t.Fatalf("bob peer-left = %v, want %q", pl, oldID)
+	}
+	if pj := b.expect(proto.TPeerJoined); pj["peerId"] != newID {
+		t.Fatalf("bob peer-joined = %v, want %q", pj, newID)
+	}
+	if ow := b.expect(proto.TOwner); ow["peerId"] != newID {
+		t.Fatalf("bob owner = %v, want %q", ow, newID)
+	}
+
+	// The old socket is closed by the server.
+	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, _, err := a1.ws.Read(rctx); err == nil {
+		t.Fatal("old socket stayed open after replacement")
+	}
+}
+
+func TestHeartbeatIdleTimeout(t *testing.T) {
+	s := New(Config{ResumeGrace: 80 * time.Millisecond, Log: quietLog()})
+	s.idleTimeout = 150 * time.Millisecond
+	s.sweepEvery = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.Run(ctx)
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	url := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	// Observer stays active with regular heartbeats.
+	obs := dial(t, url)
+	obs.send(proto.Create{T: proto.TCreate, Password: pw, Name: "obs"})
+	wObs := obs.expect(proto.TWelcome)
+	roomCode := wObs["room"].(string)
+
+	// Client A sends one hb and then goes silent: server closes it as "idle"
+	// and expires its seat after ResumeGrace.
+	a := dial(t, url)
+	a.send(proto.Join{T: proto.TJoin, Room: roomCode, Password: pw, Name: "alice"})
+	wa := a.expect(proto.TWelcome)
+	aID := wa["peerId"].(string)
+	obs.expect(proto.TPeerJoined)
+
+	// Client B never sends hb (older client): stays open past idleTimeout.
+	b := dial(t, url)
+	b.send(proto.Join{T: proto.TJoin, Room: roomCode, Password: pw, Name: "legacy"})
+	wb := b.expect(proto.TWelcome)
+	bID := wb["peerId"].(string)
+	obs.expect(proto.TPeerJoined)
+	a.expect(proto.TPeerJoined)
+
+	// Keep observer alive with periodic hb while testing A and B.
+	stopObsHB := make(chan struct{})
+	defer close(stopObsHB)
+	go func() {
+		tk := time.NewTicker(50 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopObsHB:
+				return
+			case <-tk.C:
+				b, _ := json.Marshal(proto.Envelope{T: proto.THeartbeat})
+				_ = obs.ws.Write(context.Background(), websocket.MessageText, b)
+			}
+		}
+	}()
+
+	// A opts into heartbeat liveness, then goes silent.
+	a.send(proto.Envelope{T: proto.THeartbeat})
+	rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer rcancel()
+	_, _, err := a.ws.Read(rctx)
+	if err == nil {
+		t.Fatal("silent hb client was not closed")
+	}
+	var ce websocket.CloseError
+	if !strings.Contains(err.Error(), "idle") && (websocket.CloseStatus(err) != websocket.StatusGoingAway) {
+		t.Fatalf("silent hb client close err = %v (ce=%+v), want idle close", err, ce)
+	}
+
+	// After ResumeGrace, observer sees alice leave.
+	if pl := obs.expect(proto.TPeerLeft); pl["peerId"] != aID {
+		t.Fatalf("obs got peer-left %v, want %q", pl, aID)
+	}
+
+	// Legacy client B never sent hb and must still be alive well past idleTimeout.
+	time.Sleep(200 * time.Millisecond)
+	b.send(proto.Rename{T: proto.TRename, Name: "legacy2"})
+	if rn := obs.expect(proto.TPeerRenamed); rn["peerId"] != bID || rn["name"] != "legacy2" {
+		t.Fatalf("legacy client did not survive idleTimeout: %v", rn)
+	}
+}
+
+func TestIPKey(t *testing.T) {
+	cases := map[string]string{
+		"198.51.100.7":                 "198.51.100.7",
+		"::ffff:198.51.100.7":          "198.51.100.7",
+		"2001:db8:1:2:aaaa::1":         "2001:db8:1:2::/64",
+		"2001:db8:1:2:bbbb:cccc:dd:ee": "2001:db8:1:2::/64",
+		"2001:db8:1:3::1":              "2001:db8:1:3::/64",
+		"fe80::1%eth0":                 "fe80::/64",
+		"not an ip":                    "not an ip",
+	}
+	for in, want := range cases {
+		if got := ipKey(in); got != want {
+			t.Errorf("ipKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestIPv6LimitsPer64(t *testing.T) {
+	s := New(Config{TrustProxy: true, MaxConnsPerIP: 1, Log: quietLog()})
+	url := serve(t, s)
+	dialFrom := func(ip string) (*websocket.Conn, int) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ws, resp, err := websocket.Dial(ctx, url+"/ws", &websocket.DialOptions{
+			HTTPHeader: http.Header{"X-Forwarded-For": {ip}},
+		})
+		if err != nil {
+			if resp == nil {
+				t.Fatal(err)
+			}
+			return nil, resp.StatusCode
+		}
+		t.Cleanup(func() { ws.CloseNow() })
+		return ws, 0
+	}
+	ws, st := dialFrom("2001:db8:1:2::1")
+	if st != 0 {
+		t.Fatalf("first conn: %d", st)
+	}
+	// Another address in the same /64 is the same client.
+	if _, st := dialFrom("2001:db8:1:2:ffff::9"); st != http.StatusTooManyRequests {
+		t.Fatalf("same /64: status %d, want 429", st)
+	}
+	if _, st := dialFrom("2001:db8:1:3::1"); st != 0 {
+		t.Fatalf("other /64: %d", st)
+	}
+
+	// Failed joins count per /64 too: five wrong passwords from five
+	// addresses block a sixth.
+	creator := &client{t: t, ws: ws}
+	creator.send(proto.Create{T: proto.TCreate, Password: pw, Name: "alice"})
+	code := creator.expect(proto.TWelcome)["room"].(string)
+	join := func(ip string) map[string]any {
+		ws, st := dialFrom(ip)
+		if st != 0 {
+			t.Fatalf("dial from %s: %d", ip, st)
+		}
+		defer ws.CloseNow()
+		c := &client{t: t, ws: ws}
+		c.send(proto.Join{T: proto.TJoin, Room: code, Password: "nope nope", Name: "x"})
+		return c.expect(proto.TError)
+	}
+	for i := range 5 {
+		if e := join(fmt.Sprintf("2001:db8:9:9::%x", i+1)); e["code"] != proto.ErrBadPassword {
+			t.Fatalf("attempt %d: %v", i, e)
+		}
+		waitConns(t, s, 2)
+	}
+	if e := join("2001:db8:9:9:1234::5"); e["code"] != proto.ErrRateLimited {
+		t.Fatalf("6th attempt from the same /64: %v", e)
+	}
+}
+
+// waitConns waits until s has n open /ws connections.
+func waitConns(t *testing.T, s *Server, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.connMu.Lock()
+		got := s.conns
+		s.connMu.Unlock()
+		if got == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d conns, want %d", got, n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// countReader counts the reads made of it.
+type countReader struct {
+	r     io.Reader
+	reads int
+}
+
+func (c *countReader) Read(p []byte) (int, error) { c.reads++; return c.r.Read(p) }
+
+func TestReportConcurrencyCap(t *testing.T) {
+	s := New(Config{ReportDir: t.TempDir(), Log: quietLog()})
+	const rep = `{"platform":"linux","kind":"crash","log":"x"}`
+	post := func(body io.Reader) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/report", body)
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		return rec
+	}
+	for range maxReportsAtOnce {
+		s.reportSem <- struct{}{}
+	}
+
+	// All slots taken: refused at once, before the body is read.
+	body := &countReader{r: strings.NewReader(rep)}
+	rec := post(body)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("full: status %d, Retry-After %q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if body.reads != 0 {
+		t.Fatalf("body read %d times while all slots were taken", body.reads)
+	}
+
+	// A slot frees: the next report gets in, and gives its slot back.
+	<-s.reportSem
+	if rec := post(strings.NewReader(rep)); rec.Code != http.StatusAccepted {
+		t.Fatalf("after a slot freed: status %d", rec.Code)
+	}
+	if len(s.reportSem) != maxReportsAtOnce-1 {
+		t.Fatalf("%d slots taken after the report, want %d", len(s.reportSem), maxReportsAtOnce-1)
+	}
+}
+
+func TestReportCountCapsEvictOldest(t *testing.T) {
+	post := func(s *Server, body string) int {
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/report", strings.NewReader(body)))
+		return rec.Code
+	}
+	put := func(dir, name string, age time.Duration) {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := time.Now().Add(-age)
+		os.Chtimes(p, mt, mt)
+	}
+	count := func(dir, glob string) int {
+		m, _ := filepath.Glob(filepath.Join(dir, glob))
+		return len(m)
+	}
+	exists := func(dir, name string) bool {
+		_, err := os.Stat(filepath.Join(dir, name))
+		return err == nil
+	}
+
+	// maxReportFiles reports: a new one replaces the oldest.
+	dir := t.TempDir()
+	for i := range maxReportFiles {
+		put(dir, fmt.Sprintf("old-%04d.json", i), time.Hour+time.Duration(maxReportFiles-i)*time.Second)
+	}
+	s := New(Config{ReportDir: dir, Log: quietLog()})
+	if c := post(s, `{"platform":"linux","kind":"crash","log":"new"}`); c != http.StatusAccepted {
+		t.Fatalf("at the file cap: status %d", c)
+	}
+	if n := count(dir, "*.json"); n != maxReportFiles {
+		t.Fatalf("%d reports, want %d", n, maxReportFiles)
+	}
+	if exists(dir, "old-0000.json") || !exists(dir, "old-0001.json") || count(dir, "*-linux-0-crash-*.json") != 1 {
+		t.Fatal("the oldest report should have made room for the new one")
+	}
+
+	// maxReportZips zips: a new zip replaces the oldest report with a zip;
+	// older reports without one stay.
+	dir = t.TempDir()
+	put(dir, "plain.json", 2*time.Hour)
+	for i := range maxReportZips {
+		age := time.Hour + time.Duration(maxReportZips-i)*time.Second
+		put(dir, fmt.Sprintf("z-%03d.zip", i), age)
+		put(dir, fmt.Sprintf("z-%03d.json", i), age)
+	}
+	s = New(Config{ReportDir: dir, Log: quietLog()})
+	if c := post(s, `{"platform":"linux","kind":"user","log":"x","zip":"UEsDBHp6"}`); c != http.StatusAccepted {
+		t.Fatalf("at the zip cap: status %d", c)
+	}
+	if n := count(dir, "*.zip"); n != maxReportZips {
+		t.Fatalf("%d zips, want %d", n, maxReportZips)
+	}
+	if exists(dir, "z-000.zip") || exists(dir, "z-000.json") || !exists(dir, "z-001.zip") || !exists(dir, "plain.json") {
+		t.Fatal("the oldest report with a zip should have gone, whole, and only it")
+	}
+	if count(dir, "*-linux-0-user-*.zip") != 1 {
+		t.Fatal("new zip not stored")
+	}
+	// A report without a zip leaves the zips alone.
+	if c := post(s, `{"platform":"linux","kind":"crash","log":"x"}`); c != http.StatusAccepted || count(dir, "*.zip") != maxReportZips {
+		t.Fatalf("plain report at the zip cap: status %d, %d zips", c, count(dir, "*.zip"))
+	}
+}
+
+func TestSendFromNeverClosesReceiver(t *testing.T) {
+	c := &conn{out: make(chan []byte, sendBuffer), closed: make(chan struct{})}
+	// Over half full: a member's message is dropped, the receiver stays.
+	for range sendBuffer/2 + 1 {
+		c.out <- []byte("x")
+	}
+	if c.SendFrom("p1", proto.Signal{T: proto.TSignal}) {
+		t.Fatal("relayed into a queue over half full")
+	}
+	select {
+	case <-c.closed:
+		t.Fatal("receiver closed for another member's traffic")
+	default:
+	}
+	for len(c.out) > 0 {
+		<-c.out
+	}
+
+	// Byte budget per sender: relayBurst at once, then dropped; another
+	// sender has its own.
+	big := proto.Signal{T: proto.TSignal, Data: json.RawMessage(`"` + strings.Repeat("a", 60<<10) + `"`)}
+	sent := 0
+	for range 40 {
+		if !c.SendFrom("p1", big) {
+			break
+		}
+		sent++
+		<-c.out
+	}
+	if sent == 0 || sent*60<<10 > relayBurst {
+		t.Fatalf("p1 sent %d messages of 60 KiB, burst is %d bytes", sent, relayBurst)
+	}
+	if !c.SendFrom("p2", big) {
+		t.Fatal("p2 refused for p1's traffic")
+	}
+}
+
+func TestSendClosesStuckReceiver(t *testing.T) {
+	// Server traffic to a full queue still closes the connection.
+	_, url := newTestServer(t)
+	a := dial(t, url)
+	a.send(proto.Create{T: proto.TCreate, Password: pw, Name: "alice"})
+	a.expect(proto.TWelcome)
+	c := &conn{ws: a.ws, out: make(chan []byte, 1), closed: make(chan struct{})}
+	c.out <- []byte("x")
+	if c.Send(proto.Signal{T: proto.TSignal}) {
+		t.Fatal("queued into a full queue")
+	}
+	select {
+	case <-c.closed:
+	default:
+		t.Fatal("stuck receiver not closed")
+	}
+}
+
+func TestSignalFloodRateLimited(t *testing.T) {
+	_, url := newTestServer(t)
+	a := dial(t, url)
+	a.send(proto.Create{T: proto.TCreate, Password: pw, Name: "alice"})
+	wa := a.expect(proto.TWelcome)
+	b := dial(t, url)
+	b.send(proto.Join{T: proto.TJoin, Room: wa["room"].(string), Password: pw, Name: "bob"})
+	wb := b.expect(proto.TWelcome)
+	a.expect(proto.TPeerJoined)
+
+	a.ws.SetReadLimit(maxMessage * 2)
+	// Bob floods alice with big signals: past his byte budget he hears
+	// rate_limited, and alice stays connected.
+	data := map[string]any{"sdp": strings.Repeat("a", 60<<10)}
+	for range 30 {
+		b.send(map[string]any{"t": "signal", "to": wa["peerId"], "data": data})
+	}
+	if e := b.expect(proto.TError); e["code"] != proto.ErrRateLimited {
+		t.Fatalf("flood: %v", e)
+	}
+	b.send(proto.Leave{T: proto.TLeave})
+	got := 0
+	for {
+		m := a.recv()
+		if m["t"] == proto.TSignal {
+			got++
+			continue
+		}
+		if m["t"] != proto.TPeerLeft || m["peerId"] != wb["peerId"] {
+			t.Fatalf("alice got %v", m)
+		}
+		break
+	}
+	if got == 0 || got >= 30 {
+		t.Fatalf("alice got %d of 30 signals", got)
+	}
+}
