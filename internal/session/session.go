@@ -53,6 +53,8 @@ type Config struct {
 	// AutoWatch controls whether new remote shares open automatically
 	// (nil defaults to true).
 	AutoWatch *bool
+	// OriginalOnly: never ask relays for re-encoded copies of a stream.
+	OriginalOnly bool
 	// PlaySounds controls whether quiet call notification chimes play on the
 	// call's output device (nil defaults to true).
 	PlaySounds *bool
@@ -67,6 +69,10 @@ type Config struct {
 	// UploadKbps (relay) caps what transcoded renditions may add to our
 	// upload; 0 = no cap.
 	UploadKbps int
+	// SpeedTest: while we volunteer as relay, have the server measure our
+	// upload so the planner can give us more members (the app; tests that
+	// don't need it leave it off).
+	SpeedTest bool
 	// E2EE: Create asks for a room whose media is encrypted end to end
 	// (builds below proto.E2EEBuild, dev builds included, create plain rooms);
 	// Join requires the room to be encrypted.
@@ -95,6 +101,16 @@ type Member struct {
 	Frames int    `json:"frames,omitempty"` // decoded frames (count view)
 	Pair   string `json:"pair,omitempty"`   // ICE pair type, e.g. host/srflx
 	Layer  string `json:"layer,omitempty"`  // what we send them: high | 1080p | 720p | low | off
+	// Relay: they relay video in the room, for RelayFor members.
+	Relay    bool `json:"relay,omitempty"`
+	RelayFor int  `json:"relayFor,omitempty"`
+	// Via names the relay their video comes to us through ("" = straight
+	// from them); ViaReencoded: it re-encodes it (a smaller copy);
+	// ViaCheck: ok, unverified or altering, from the fingerprints their
+	// client sends of its video.
+	Via          string `json:"via,omitempty"`
+	ViaReencoded bool   `json:"viaReencoded,omitempty"`
+	ViaCheck     string `json:"viaCheck,omitempty"`
 	// Recv is the height their provider (they, or the relay) says it sends
 	// us; 0 = nothing or unknown.
 	Recv int `json:"recv,omitempty"`
@@ -174,6 +190,9 @@ type State struct {
 	PeakUploadKbps  int          `json:"peakUploadKbps,omitempty"`
 	TxKbps          int          `json:"txKbps,omitempty"`
 	HighFPS         int          `json:"highFps,omitempty"`
+	// UploadTestKbps is our upload as the server measured it when we
+	// volunteered as relay (0 = not tested).
+	UploadTestKbps int `json:"uploadTestKbps,omitempty"`
 	// SourceNote: sharing stopped on its own (the shared window closed, or
 	// the capture failed).
 	SourceNote string `json:"sourceNote,omitempty"`
@@ -321,6 +340,8 @@ type Session struct {
 	relayRefused bool
 	reconnAt     time.Time          // our signaling resume started; zero = connected
 	endReason    string             // why the session ended, for the user ("" = we left)
+	encMu        sync.Mutex         // one Encrypt at a time
+	encRes       chan error         // the waiting Encrypt's answer (nil = none waits)
 	slotLost     bool               // ended because the server no longer had our slot (SlotLost)
 	resumeLost   bool               // ended because signaling dropped and resume failed for a non-server reason
 	lostSeat     *proto.ReplaceSeat // seat to replace on the next join after any resume failure
@@ -382,6 +403,7 @@ type Session struct {
 	onChange   func()
 
 	gridMu sync.Mutex // serializes regrid; held before mu
+	viaKey string     // what the tiles last said about relays (refreshVia; mu)
 	// grids are the video windows: key "" is the main streaming window and
 	// key feedID is a pop-out window. gridKeys is what each shows, so
 	// regrid skips no-op rebuilds.
@@ -455,6 +477,24 @@ const (
 // answered with a plain one. Only a broken or hostile server does that, so we
 // leave rather than send media in the clear.
 var ErrE2EEDowngrade = errors.New("the server did not make the room end-to-end encrypted")
+
+// EncryptBlocked: members whose builds can't encrypt end to end (Names)
+// keep the session from being encrypted.
+type EncryptBlocked struct {
+	Names []string
+}
+
+func (e *EncryptBlocked) Error() string {
+	return "Encryption can't be turned on: " + strings.Join(e.Names, ", ") + " must update Bellion Share first."
+}
+
+// encryptWait bounds how long Encrypt waits for the server's answer.
+var encryptWait = 10 * time.Second
+
+var (
+	errEncryptNotOwner = errors.New("only the room's owner can do that")
+	errEncryptNoAnswer = errors.New("The server didn't turn on encryption. It may need an update.")
+)
 
 // Create makes a new room. An empty password gets a random one.
 func Create(ctx context.Context, cfg Config, password string) (*Session, error) {
@@ -606,6 +646,9 @@ func (s *Session) start(sig *sigclient.Client) (*Session, error) {
 			s.endReason = kickedReason(by, ban)
 			s.mu.Unlock()
 		},
+		OnEncrypted:      s.encrypted,
+		OnEncryptRefused: s.encryptRefused,
+		OnE2EEDowngrade:  s.e2eeDowngrade,
 		OnRelayRefused: func() {
 			s.mu.Lock()
 			s.relayRefused = true
@@ -616,7 +659,9 @@ func (s *Session) start(sig *sigclient.Client) (*Session, error) {
 		CanEncode:     s.canEncode,
 		NewTranscoder: s.newTranscoder,
 		UploadKbps:    s.cfg.UploadKbps,
+		SpeedTest:     s.cfg.SpeedTest,
 		OnSending:     s.gotSending,
+		OnVerify:      func(string) { go s.refreshVia() },
 		OnHighFPS: func(fps int) {
 			s.mu.Lock()
 			s.bwFPS = fps
@@ -654,6 +699,7 @@ func (s *Session) start(sig *sigclient.Client) (*Session, error) {
 		sig.Leave()
 		return nil, err
 	}
+	mesh.SetOriginalOnly(s.cfg.OriginalOnly)
 	s.mu.Lock()
 	s.mesh = mesh
 	s.mu.Unlock()
@@ -840,7 +886,7 @@ func (s *Session) gotSending(origin string, height, top int, congested bool) {
 		}
 		if tr.Next.Watched() {
 			if s.players[origin] == nil && !s.closed && s.cfg.View != "none" && !s.cfg.NoPlayback {
-				if pl, err := media.StartPlayer(s.viewLocked()); err == nil {
+				if pl, err := s.newPlayer(origin); err == nil {
 					s.players[origin] = pl
 					regrid = regrid || pl.Channel != ""
 				} else {
@@ -1156,7 +1202,7 @@ func (s *Session) pushVideo(peer string, au []byte) bool {
 	}
 	if pl == nil {
 		var err error
-		if pl, err = media.StartPlayer(s.viewLocked()); err != nil {
+		if pl, err = s.newPlayer(peer); err != nil {
 			s.mu.Unlock()
 			s.cfg.Log.Error("player", "err", err)
 			return true
@@ -1272,6 +1318,7 @@ func (s *Session) regrid() {
 			if tag := identity.Tag(s.mesh.IDKey(id)); tag != "" {
 				t.Label += "#" + tag
 			}
+			t.Via, t.ViaReencoded, t.ViaCheck = s.viaOf(id)
 			return t, true
 		}
 		for _, id := range s.feeds.MainFeeds() {
@@ -1494,6 +1541,7 @@ func (s *Session) regridLocked(k string, cfg media.GridConfig) bool {
 		if key == s.gridKeys[k] {
 			for _, t := range cfg.Tiles {
 				g.SetState(t.ID, t.Muted, t.Volume, t.Pinned, t.PoppedOut)
+				g.SetVia(t.ID, t.Via, t.ViaReencoded, t.ViaCheck)
 			}
 			g.SetFPS(cfg.FPS)
 			return false
@@ -1637,7 +1685,7 @@ func (s *Session) ToggleWatch(id string) error {
 			s.shareNotice, s.shareNoticePeer = "", ""
 		}
 		if s.players[id] == nil && !s.closed && s.cfg.View != "none" && !s.cfg.NoPlayback {
-			if pl, err := media.StartPlayer(s.viewLocked()); err == nil {
+			if pl, err := s.newPlayer(id); err == nil {
 				s.players[id] = pl
 			} else {
 				s.cfg.Log.Error("player", "err", err)
@@ -1768,6 +1816,69 @@ func (s *Session) selfViewChanged() {
 	s.mu.Unlock()
 	if changed && f != nil {
 		f(v)
+	}
+}
+
+// SetOriginalOnly updates "Only accept original video (no re-encoded
+// copies from relays)".
+func (s *Session) SetOriginalOnly(on bool) {
+	s.mu.Lock()
+	s.cfg.OriginalOnly = on
+	s.mu.Unlock()
+	s.mesh.SetOriginalOnly(on)
+}
+
+// newPlayer starts a player for origin's video whose decoded frames are
+// checked against origin's fingerprints when they come through a relay.
+func (s *Session) newPlayer(origin string) (*media.Player, error) {
+	pl, err := media.StartPlayer(s.viewLocked())
+	if err == nil {
+		mesh := s.mesh
+		pl.SetOnPrint(func(h uint64) { mesh.ViewPrint(origin, h) })
+	}
+	return pl, err
+}
+
+// viaOf is the relay origin's video comes to us through ("" = none),
+// whether it re-encodes it, and how it checks out: ok, unverified or
+// altering.
+func (s *Session) viaOf(origin string) (relay string, reencoded bool, check string) {
+	v := s.mesh.RelayView(origin)
+	if v.Relay == "" {
+		return "", false, ""
+	}
+	switch v.Verify {
+	case rtc.VerifyOK:
+		check = "ok"
+	case rtc.VerifyAltering:
+		check = "altering"
+	default:
+		check = "unverified"
+	}
+	return s.mesh.Name(v.Relay), v.Reencoded, check
+}
+
+// refreshVia redraws the tiles when what they say about relays changed.
+func (s *Session) refreshVia() {
+	s.mu.Lock()
+	var ids []string
+	for id := range s.players {
+		ids = append(ids, id)
+	}
+	s.mu.Unlock()
+	slices.Sort(ids)
+	var key strings.Builder
+	for _, id := range ids {
+		r, re, c := s.viaOf(id)
+		fmt.Fprintf(&key, "%s %s %t %s;", id, r, re, c)
+	}
+	s.mu.Lock()
+	same := s.viaKey == key.String()
+	s.viaKey = key.String()
+	s.mu.Unlock()
+	if !same {
+		s.regrid()
+		s.changed()
 	}
 }
 
@@ -2293,6 +2404,7 @@ func (s *Session) watchVisibility() {
 			s.cfg.Log.Info("video windows", "minimized", hidden)
 		}
 		s.applyAutoQuality() // also covers peers that joined since
+		s.refreshVia()
 	}
 }
 
@@ -2770,6 +2882,7 @@ func (s *Session) startSourceLocked(kind media.SourceKind) (uint64, error) {
 		return gen, errors.New("session closed")
 	}
 	s.src, s.srcKind, s.encoder = src, kind, enc
+	src.SetOnPrint(s.mesh.OwnPrint)
 	s.meter.Store(&shareMeter{src, &highAUs, &maxSendSec})
 	s.srcGen++
 	gen = s.srcGen
@@ -3531,6 +3644,84 @@ func (s *Session) Kick(id string, ban bool) error {
 	return s.mesh.Kick(id, ban)
 }
 
+// Encrypt (owner) turns on end-to-end encryption for everyone. It can't be
+// turned off again. It returns once the server agreed or refused
+// (*EncryptBlocked names who keeps it from happening).
+func (s *Session) Encrypt() error {
+	s.encMu.Lock()
+	defer s.encMu.Unlock()
+	if s.mesh.Encrypted() {
+		return nil
+	}
+	if s.mesh.Owner() != s.mesh.Me() {
+		return errEncryptNotOwner
+	}
+	if names := s.mesh.CantEncrypt(); len(names) > 0 {
+		return &EncryptBlocked{Names: names}
+	}
+	res := make(chan error, 1)
+	s.mu.Lock()
+	s.encRes = res
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.encRes = nil
+		s.mu.Unlock()
+	}()
+	if err := s.mesh.Encrypt(); err != nil {
+		return err
+	}
+	select {
+	case err := <-res:
+		return err
+	case <-s.done:
+		return errors.New("not in a session")
+	case <-time.After(encryptWait):
+		if s.mesh.Encrypted() {
+			return nil
+		}
+		return errEncryptNoAnswer
+	}
+}
+
+// encryptDone answers a waiting Encrypt, if any.
+func (s *Session) encryptDone(err error) {
+	s.mu.Lock()
+	res := s.encRes
+	s.mu.Unlock()
+	if res != nil {
+		select {
+		case res <- err:
+		default:
+		}
+	}
+}
+
+// encrypted: the owner turned encryption on (mesh.OnEncrypted).
+func (s *Session) encrypted() {
+	s.cfg.Log.Info("the session is now end-to-end encrypted")
+	s.encryptDone(nil)
+	s.changed()
+}
+
+// encryptRefused: the server kept the session unencrypted because of
+// names' builds (mesh.OnEncryptRefused).
+func (s *Session) encryptRefused(names []string) {
+	s.encryptDone(&EncryptBlocked{Names: names})
+}
+
+// e2eeDowngrade: the server says our encrypted session isn't encrypted
+// any more. Only a broken or hostile server does that: leave.
+func (s *Session) e2eeDowngrade() {
+	s.cfg.Log.Warn("leaving: the server tried to turn end-to-end encryption off")
+	s.mu.Lock()
+	if s.endReason == "" {
+		s.endReason = ErrE2EEDowngrade.Error()
+	}
+	s.mu.Unlock()
+	go s.Close()
+}
+
 // SlotLost reports whether the session ended because, after a signaling
 // drop, the server no longer had our slot (resume_failed): the
 // room is likely still there, and a fresh join (Rejoin) gets back in.
@@ -3665,6 +3856,7 @@ func (s *Session) State() State {
 		UploadLimitKbps:   upLimit,
 		AutoUploadKbps:    autoUp,
 		PeakUploadKbps:    peakUp,
+		UploadTestKbps:    s.mesh.SpeedTestKbps(),
 		TxKbps:            txUp,
 		HighFPS:           s.highFPSLocked(),
 		ResolutionNote:    s.resNote,
@@ -3703,6 +3895,8 @@ func (s *Session) State() State {
 			c.Limit = "cpu"
 		}
 		c.Hint = linkHint(c)
+		c.Relay, c.RelayFor = slices.Contains(relays, m.ID), children[m.ID]
+		c.Via, c.ViaReencoded, c.ViaCheck = s.viaOf(m.ID)
 		if l, ok := layers[m.ID]; ok {
 			switch l {
 			case media.High:

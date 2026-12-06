@@ -92,9 +92,6 @@ The full guide, with upload sizing, a systemd unit and troubleshooting:
   sharing), and people in the channel see who's sharing and a **Watch**
   button. It only reads which voice channel you're in.
   See [Discord integration](https://bellion.app/docs/discord).
-- **Not open to everyone yet:** Discord is still reviewing the Bellion app.
-  Until then, Connect Discord only works for people added as testers, and
-  there are only a few tester slots for now.
 
 **Rooms and security**
 - Sessions are a room code plus an optional password, shared as one link;
@@ -103,7 +100,10 @@ The full guide, with upload sizing, a systemd unit and troubleshooting:
   rooms for one-click rejoining.
 - End-to-end encryption, on by default: each sender encrypts its media with
   keys only room members get, so a TURN server passing it on can't read it;
-  a relay is a room member and can.
+  a relay is a room member and can. A session is encrypted or not for its
+  whole life; the owner can turn encryption on in an unencrypted session
+  (the padlock at the bottom right), but nobody can turn it off. A closed
+  padlock means encrypted; an open one, with a warning, means not.
 - Each person has an identity key; names show with a 4-digit tag derived from
   it (like Alice#4417), and Bellion Share refuses to connect to someone whose
   encryption keys don't match their identity. A safety code everyone can read

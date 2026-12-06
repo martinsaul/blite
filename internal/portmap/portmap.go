@@ -189,6 +189,9 @@ func (m *Mapper) renewLoop(ctx context.Context, mp mapper, life time.Duration) t
 		}
 		life = got
 		s := m.State()
+		if ext != s.External {
+			m.log.Debug("portmap: external address changed on renewal", "method", mp.name(), "old", s.External, "new", ext)
+		}
 		s.External = ext
 		m.set(s)
 	}
@@ -197,31 +200,66 @@ func (m *Mapper) renewLoop(ctx context.Context, mp mapper, life time.Duration) t
 // open tries each way the router may speak, in order.
 func (m *Mapper) open(ctx context.Context) (mapper, netip.AddrPort, time.Duration, error) {
 	var errs []error
-	for _, try := range m.find(ctx) {
+	tries := m.find(ctx)
+	for i, try := range tries {
 		if ctx.Err() != nil {
 			return nil, netip.AddrPort{}, 0, ctx.Err()
 		}
-		mp, err := try(ctx)
+		mp, ext, life, err := m.try(ctx, try)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		timeout := upnpTimeout
-		if _, ok := mp.(*pmp); ok {
-			timeout = pmpTimeout
+		if mp.name() == natpmpName {
+			mp, ext, life = m.crossCheck(ctx, tries[i+1:], mp, ext, life)
 		}
-		tctx, cancel := context.WithTimeout(ctx, timeout)
-		ext, life, err := mp.mapPort(tctx, m.port, lease)
-		cancel()
-		if err == nil {
-			return mp, ext, life, nil
-		}
-		errs = append(errs, err)
+		return mp, ext, life, nil
 	}
 	if len(errs) == 0 {
 		errs = append(errs, errors.New("no router found"))
 	}
 	return nil, netip.AddrPort{}, 0, errors.Join(errs...)
+}
+
+// try finds one mapper and maps the port with it.
+func (m *Mapper) try(ctx context.Context, try func(context.Context) (mapper, error)) (mapper, netip.AddrPort, time.Duration, error) {
+	mp, err := try(ctx)
+	if err != nil {
+		return nil, netip.AddrPort{}, 0, err
+	}
+	timeout := upnpTimeout
+	if _, ok := mp.(*pmp); ok {
+		timeout = pmpTimeout
+	}
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ext, life, err := mp.mapPort(tctx, m.port, lease)
+	if err != nil {
+		return nil, netip.AddrPort{}, 0, err
+	}
+	return mp, ext, life, nil
+}
+
+// crossCheck tries the remaining ways after NAT-PMP mapped the port. NAT-PMP
+// replies are unauthenticated UDP, so anyone on the LAN can spoof the
+// external address: when another way maps too, we use it instead. The
+// NAT-PMP mapping is left to expire, as unmapping it could remove the same
+// entry on a router that shares one table.
+func (m *Mapper) crossCheck(ctx context.Context, rest []func(context.Context) (mapper, error), mp mapper, ext netip.AddrPort, life time.Duration) (mapper, netip.AddrPort, time.Duration) {
+	for _, try := range rest {
+		if ctx.Err() != nil {
+			break
+		}
+		other, oext, olife, err := m.try(ctx, try)
+		if err != nil {
+			continue
+		}
+		if oext.Addr() != ext.Addr() {
+			m.log.Info("portmap: NAT-PMP external address disagrees, using "+other.name(), "natpmp", ext, "other", oext)
+		}
+		return other, oext, olife
+	}
+	return mp, ext, life
 }
 
 // pmp speaks PCP to the gateway, or NAT-PMP once the gateway said it
@@ -274,11 +312,10 @@ func findMappers(ctx context.Context) []func(context.Context) (mapper, error) {
 		})
 	}
 	out = append(out, func(ctx context.Context) (mapper, error) {
-		dst := gw
 		if gwErr != nil {
-			dst = netip.MustParseAddr("192.0.2.1")
+			return nil, errUnknownGateway
 		}
-		local, err := localIPTo(dst)
+		local, err := localIPTo(gw)
 		if err != nil {
 			return nil, err
 		}

@@ -5,11 +5,13 @@ package room
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -61,6 +63,12 @@ type relayOutbox interface {
 	SendFrom(from string, msg any) bool
 }
 
+// addressed is an Outbox that knows its client's IP address. Bans also
+// bar it (Room.netOf).
+type addressed interface {
+	Addr() string
+}
+
 // replaceable is an Outbox that can close once the messages already queued
 // on it are out (a resume moved its peer to another connection).
 type replaceable interface {
@@ -77,8 +85,13 @@ type Peer struct {
 	Build   int    // client build number (0 = unknown)
 	caps    proto.Caps
 	sharing bool
+	avoid   map[string]bool // relays it asked not to be homed on
+	// speedKbps is its upload as the server measured it (speed test), 0
+	// = not tested.
+	speedKbps int
 
 	resume tokenHash // of the resume token; the token itself is only sent
+	net    string    // keyed hash of its network address (Room.netOf), "" unknown
 	out    Outbox    // nil while disconnected
 	lostAt time.Time // when out became nil
 }
@@ -109,6 +122,10 @@ type Room struct {
 	host    string          // hosted relay's peer ID ("" = an ordinary room)
 	allowed map[string]bool // identity keys that take ownership from the host
 	banned  map[string]bool // identity keys the owner banned
+	// bannedNets: network addresses the owner banned, as Room.netOf
+	// hashes, keyed with netKey (made on first use) so no address is kept.
+	bannedNets map[string]bool
+	netKey     []byte
 	// hold: the owner dropped or left to update. Until hold.until nobody
 	// else gets the room; owner keeps the away peer's ID meanwhile, even
 	// once that slot is gone (the only time owner may name a non-member).
@@ -268,6 +285,33 @@ type tokenHash [sha256.Size]byte
 
 func hashToken(t string) tokenHash { return sha256.Sum256([]byte(t)) }
 
+// netOf is the keyed hash of out's network address ("" if unknown): the
+// IPv4 address, or the /64 of an IPv6 one, as one subscriber usually gets a
+// whole /64.
+func (r *Room) netOf(out Outbox) string {
+	a, ok := out.(addressed)
+	if !ok || a.Addr() == "" {
+		return ""
+	}
+	n := a.Addr()
+	if ip, err := netip.ParseAddr(n); err == nil {
+		if ip = ip.Unmap().WithZone(""); ip.Is4() {
+			n = ip.String()
+		} else {
+			n = netip.PrefixFrom(ip, 64).Masked().String()
+		}
+	}
+	if r.netKey == nil {
+		r.netKey = make([]byte, 32)
+		if _, err := rand.Read(r.netKey); err != nil {
+			panic("crypto/rand failed: " + err.Error())
+		}
+	}
+	h := hmac.New(sha256.New, r.netKey)
+	h.Write([]byte(n))
+	return base64.RawStdEncoding.EncodeToString(h.Sum(nil))
+}
+
 // validName: '#' is reserved for the identity tag clients append (name#1234).
 func validName(s string) bool  { return len(s) > 0 && len(s) <= 64 && !strings.Contains(s, "#") }
 func validIDKey(s string) bool { return len(s) <= 128 }
@@ -342,7 +386,7 @@ func (m *Manager) CreateFixed(ctx context.Context, code, password, name, idKey s
 		}
 	}
 	joinExisting := func() (Seat, error) {
-		seat, err := m.Join(ctx, code, password, name, idKey, proven, ver, build, out)
+		seat, err := m.join(ctx, code, password, name, idKey, proven, ver, build, nil, true, out)
 		if err != nil {
 			return seat, err
 		}
@@ -394,6 +438,12 @@ func (m *Manager) Join(ctx context.Context, code, password, name, idKey string, 
 // same room whose resume token matches) before seating the new peer. A wrong
 // or unknown token is ignored silently.
 func (m *Manager) JoinReplacing(ctx context.Context, code, password, name, idKey string, proven bool, ver string, build int, replaces *proto.ReplaceSeat, out Outbox) (Seat, error) {
+	return m.join(ctx, code, password, name, idKey, proven, ver, build, replaces, false, out)
+}
+
+// join is JoinReplacing; host: the caller is the room's hosted relay
+// (CreateFixed), which no ban bars.
+func (m *Manager) join(ctx context.Context, code, password, name, idKey string, proven bool, ver string, build int, replaces *proto.ReplaceSeat, host bool, out Outbox) (Seat, error) {
 	if !validName(name) || !validIDKey(idKey) || !validVer(ver) || len(password) > MaxPasswordLen {
 		return Seat{}, ErrBadRequest
 	}
@@ -430,6 +480,9 @@ func (m *Manager) JoinReplacing(ctx context.Context, code, password, name, idKey
 				replacing = old
 			}
 		}
+	}
+	if !host && r.bannedNets[r.netOf(out)] && !m.ownerJoiningLocked(r, idKey, proven, replacing) {
+		return Seat{}, ErrBanned // as for a banned key: don't tell why
 	}
 	peersAfter := len(r.peers)
 	if replacing != nil {
@@ -477,6 +530,23 @@ func (m *Manager) JoinReplacing(ctx context.Context, code, password, name, idKey
 	return seat, nil
 }
 
+// ownerJoiningLocked reports whether a joiner is the room's owner coming
+// back: it replaces the owner's slot, or its proven identity key is the
+// owner's, the one the room is held for, or one that takes ownership from
+// the host. A ban of its network address never locks the owner out.
+func (m *Manager) ownerJoiningLocked(r *Room, idKey string, proven bool, replacing *Peer) bool {
+	if replacing != nil && replacing.ID == r.owner {
+		return true
+	}
+	if !proven || idKey == "" {
+		return false
+	}
+	if o := r.peers[r.owner]; o != nil && o.proven && o.IDKey == idKey {
+		return true
+	}
+	return r.allowed[idKey] || m.holding(r) && r.hold.idKey == idKey
+}
+
 // Probe reports whether room code exists and password opens it, without
 // creating a room or changing its state.
 func (m *Manager) Probe(code, password string) bool {
@@ -511,7 +581,7 @@ func (m *Manager) ProbeContext(ctx context.Context, code, password string) (bool
 
 func (m *Manager) seatLocked(r *Room, name, idKey string, proven bool, ver string, build int, out Outbox) Seat {
 	token := randToken(24)
-	p := &Peer{ID: randToken(9), Name: name, IDKey: idKey, proven: proven && idKey != "", Ver: ver, Build: build, resume: hashToken(token), out: out}
+	p := &Peer{ID: randToken(9), Name: name, IDKey: idKey, proven: proven && idKey != "", Ver: ver, Build: build, resume: hashToken(token), net: r.netOf(out), out: out}
 	others := m.othersLocked(r, "")
 	r.restored = false
 	r.peers[p.ID] = p
@@ -561,7 +631,9 @@ func (m *Manager) othersLocked(r *Room, except string) []proto.Peer {
 	return others
 }
 
-// Resume reattaches out to a held slot. The old connection, if any, is replaced.
+// Resume reattaches out to a held slot. The old connection, if any, is
+// replaced. From a banned network address only the owner and the host may
+// resume.
 func (m *Manager) Resume(code, peerID, token string, out Outbox) (Seat, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -572,6 +644,12 @@ func (m *Manager) Resume(code, peerID, token string, out Outbox) (Seat, error) {
 	p := r.peers[peerID]
 	if h := hashToken(token); p == nil || subtle.ConstantTimeCompare(h[:], p.resume[:]) != 1 {
 		return Seat{}, ErrResumeFailed
+	}
+	if n := r.netOf(out); n != "" {
+		if r.bannedNets[n] && p.ID != r.owner && p.ID != r.host {
+			return Seat{}, ErrResumeFailed // what a banned member's resume gets
+		}
+		p.net = n
 	}
 	if old, ok := p.out.(replaceable); ok && p.out != out {
 		old.CloseWhenSent() // what was queued before now still goes out
@@ -714,7 +792,10 @@ func (m *Manager) SetSharing(code, peerID string, on bool) error {
 	if r == nil || r.peers[peerID] == nil {
 		return ErrNoRoom
 	}
-	r.peers[peerID].sharing = on
+	if p := r.peers[peerID]; p.sharing != on {
+		p.sharing = on
+		m.announceLocked(r, "", false) // direct links follow sharers
+	}
 	return nil
 }
 
@@ -739,8 +820,51 @@ func (m *Manager) Transfer(code, by, to string) error {
 	return nil
 }
 
+// E2EEBlocked is Encrypt's error when members' builds can't encrypt end
+// to end: Peers are their IDs, in join order.
+type E2EEBlocked struct {
+	Peers []string
+}
+
+func (e *E2EEBlocked) Error() string { return proto.ErrE2EEUnsupported }
+
+// Encrypt turns on end-to-end encryption for the room if `by` may moderate
+// and every member's build can do it, and tells everyone. Nothing turns it
+// off again. Asking again only tells `by`.
+func (m *Manager) Encrypt(code, by string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := m.rooms[code]
+	if r == nil {
+		return ErrNoRoom
+	}
+	if !r.canModerate(by) {
+		return ErrNotOwner
+	}
+	msg := proto.Encrypted{T: proto.TEncrypted}
+	if r.e2ee {
+		if p := r.peers[by]; p != nil && p.out != nil {
+			p.out.Send(msg)
+		}
+		return nil
+	}
+	var old []string
+	for _, id := range r.order {
+		if r.peers[id].Build < proto.E2EEBuild {
+			old = append(old, id)
+		}
+	}
+	if len(old) > 0 {
+		return &E2EEBlocked{Peers: old}
+	}
+	r.e2ee = true
+	m.broadcastLocked(r, "", msg)
+	return nil
+}
+
 // Kick removes `to` if `by` may moderate; ban also bars its identity key
-// from joining again while the room lives. The host can't be kicked.
+// and its network address (Room.netOf) from joining again while the room
+// lives. The host can't be kicked.
 func (m *Manager) Kick(code, by, to string, ban bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -760,6 +884,12 @@ func (m *Manager) Kick(code, by, to string, ban bool) error {
 			r.banned = map[string]bool{}
 		}
 		r.banned[p.IDKey] = true
+	}
+	if ban && p.net != "" {
+		if r.bannedNets == nil {
+			r.bannedNets = map[string]bool{}
+		}
+		r.bannedNets[p.net] = true
 	}
 	if out := p.out; out != nil {
 		out.Send(proto.Kicked{T: proto.TKicked, By: r.peers[by].Name, Ban: ban})

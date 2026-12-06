@@ -107,6 +107,8 @@ func (f *fakeBackend) SetPlaySounds(on bool) error {
 	return nil
 }
 
+func (f *fakeBackend) SetOriginalOnly(bool) error { return nil }
+
 func (f *fakeBackend) SetAutoWatch(on bool) error {
 	f.mu.Lock()
 	f.autoWatch = &on

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -13,7 +14,8 @@ import (
 // Snapshot and Restore save the rooms as JSON, so a restarted server keeps
 // them: members resume into their old slots instead of rejoining. A snapshot
 // holds password hashes and resume-token hashes, never a password or a
-// usable token, but keep it private anyway.
+// usable token, and banned network addresses only as keyed hashes, but keep
+// it private anyway.
 
 const snapshotVersion = 1
 
@@ -38,8 +40,11 @@ type snapRoom struct {
 	Host    string          `json:"host,omitempty"`
 	Allowed map[string]bool `json:"allowed,omitempty"`
 	Banned  map[string]bool `json:"banned,omitempty"`
-	Hold    *snapHold       `json:"hold,omitempty"`
-	EmptyAt time.Time       `json:"emptyAt,omitzero"`
+	// BannedNets: Room.bannedNets, hashes keyed with NetKey.
+	BannedNets map[string]bool `json:"bannedNets,omitempty"`
+	NetKey     []byte          `json:"netKey,omitempty"`
+	Hold       *snapHold       `json:"hold,omitempty"`
+	EmptyAt    time.Time       `json:"emptyAt,omitzero"`
 }
 
 type snapPeer struct {
@@ -50,6 +55,8 @@ type snapPeer struct {
 	Ver    string     `json:"ver,omitempty"`
 	Build  int        `json:"build,omitempty"`
 	Caps   proto.Caps `json:"caps"`
+	Speed  int        `json:"speed,omitempty"` // speed test, kbit/s
+	Avoid  []string   `json:"avoid,omitempty"` // relays it avoids
 	Resume []byte     `json:"resume"`          // SHA-256 of the resume token
 	LostAt time.Time  `json:"lostAt,omitzero"` // zero = it was connected
 }
@@ -79,12 +86,15 @@ func (r *Room) snap() snapRoom {
 		RelayQ: r.relayQ, Paused: r.paused, Plan: r.plan, E2EE: r.e2ee, Channel: r.channel,
 		Owner: r.owner, Host: r.host, Allowed: r.allowed, Banned: r.banned, EmptyAt: r.emptyAt,
 	}
+	if len(r.bannedNets) > 0 {
+		sr.BannedNets, sr.NetKey = r.bannedNets, r.netKey
+	}
 	if r.hold != nil {
 		sr.Hold = &snapHold{IDKey: r.hold.idKey, Until: r.hold.until}
 	}
 	for _, id := range r.order {
 		p := r.peers[id]
-		sr.Peers = append(sr.Peers, snapPeer{ID: p.ID, Name: p.Name, IDKey: p.IDKey, Proven: p.proven, Ver: p.Ver, Build: p.Build, Caps: p.caps, Resume: p.resume[:], LostAt: p.lostAt})
+		sr.Peers = append(sr.Peers, snapPeer{ID: p.ID, Name: p.Name, IDKey: p.IDKey, Proven: p.proven, Ver: p.Ver, Build: p.Build, Caps: p.caps, Speed: p.speedKbps, Avoid: slices.Sorted(maps.Keys(p.avoid)), Resume: p.resume[:], LostAt: p.lostAt})
 	}
 	return sr
 }
@@ -142,6 +152,7 @@ func (m *Manager) RestoreReport(data []byte) (int, []string, error) {
 			if !old.restored {
 				continue
 			}
+			r.e2ee = r.e2ee || old.e2ee // encryption is never turned off
 			m.dropRoomLocked(old)
 		}
 		m.rooms[r.Code] = r
@@ -168,6 +179,9 @@ func (m *Manager) restoreRoom(sr snapRoom, note func(string)) *Room {
 		relayQ: sr.RelayQ, paused: sr.Paused, plan: sr.Plan, e2ee: sr.E2EE, channel: sr.Channel,
 		owner: sr.Owner, host: sr.Host, allowed: sr.Allowed, banned: sr.Banned, emptyAt: sr.EmptyAt,
 	}
+	if len(sr.NetKey) > 0 { // without its key a hash matches nothing
+		r.bannedNets, r.netKey = sr.BannedNets, sr.NetKey
+	}
 	if (len(r.pw.key) == 0) != (len(r.pw.salt) == 0) {
 		note("skipped: half a password hash")
 		return nil
@@ -180,7 +194,13 @@ func (m *Manager) restoreRoom(sr snapRoom, note func(string)) *Room {
 			note(fmt.Sprintf("dropped unreadable member %q", sp.ID))
 			continue
 		}
-		p := &Peer{ID: sp.ID, Name: sp.Name, IDKey: sp.IDKey, proven: sp.Proven && sp.IDKey != "", Ver: sp.Ver, Build: sp.Build, caps: sp.Caps, lostAt: sp.LostAt}
+		p := &Peer{ID: sp.ID, Name: sp.Name, IDKey: sp.IDKey, proven: sp.Proven && sp.IDKey != "", Ver: sp.Ver, Build: sp.Build, caps: sp.Caps, speedKbps: min(max(sp.Speed, 0), maxUpKbps), lostAt: sp.LostAt}
+		for _, id := range sp.Avoid {
+			if p.avoid == nil {
+				p.avoid = map[string]bool{}
+			}
+			p.avoid[id] = true
+		}
 		copy(p.resume[:], sp.Resume)
 		r.peers[p.ID] = p
 		r.order = append(r.order, p.ID)

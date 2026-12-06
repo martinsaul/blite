@@ -1421,3 +1421,64 @@ func TestSignalFloodRateLimited(t *testing.T) {
 		t.Fatalf("alice got %d of 30 signals", got)
 	}
 }
+
+// A ban bars the banned member's address (as the trusted proxy reports it)
+// for whatever key comes back from it, and no message to clients carries
+// anyone's address.
+func TestBanBarsAddress(t *testing.T) {
+	url := serve(t, New(Config{TrustProxy: true, Log: quietLog()}))
+	dialFrom := func(ip string) *client {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ws, _, err := websocket.Dial(ctx, url+"/ws", &websocket.DialOptions{
+			HTTPHeader: http.Header{"X-Forwarded-For": {ip}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ws.CloseNow() })
+		return &client{t: t, ws: ws}
+	}
+	raw := func(c *client, typ string) map[string]any {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, b, err := c.ws.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ip := range []string{"203.0.113", "198.51.100", "2001:db8"} {
+			if strings.Contains(string(b), ip) {
+				t.Fatalf("%s carries an address: %s", typ, b)
+			}
+		}
+		var m map[string]any
+		json.Unmarshal(b, &m)
+		if m["t"] != typ {
+			t.Fatalf("want %s, got %s", typ, b)
+		}
+		return m
+	}
+
+	a := dialFrom("203.0.113.10")
+	a.send(proto.Create{T: proto.TCreate, Password: pw, Name: "alice", IDKey: "ka"})
+	code := raw(a, proto.TWelcome)["room"].(string)
+	b := dialFrom("2001:db8:1:2::5")
+	b.send(proto.Join{T: proto.TJoin, Room: code, Password: pw, Name: "bob", IDKey: "kb"})
+	raw(b, proto.TWelcome)
+	bob := raw(a, proto.TPeerJoined)["peerId"]
+
+	a.send(proto.Kick{T: proto.TKick, PeerID: bob.(string), Ban: true})
+	b.expect(proto.TKicked)
+	a.expect(proto.TPeerLeft)
+
+	e := dialFrom("2001:db8:1:2::77")
+	e.send(proto.Join{T: proto.TJoin, Room: code, Password: pw, Name: "bob", IDKey: "kfresh"})
+	if m := e.expect(proto.TError); m["code"] != proto.ErrBanned {
+		t.Fatalf("fresh key from the banned /64: %v", m)
+	}
+	c := dialFrom("198.51.100.8")
+	c.send(proto.Join{T: proto.TJoin, Room: code, Password: pw, Name: "carol", IDKey: "kc"})
+	raw(c, proto.TWelcome)
+	raw(a, proto.TPeerJoined)
+}

@@ -67,6 +67,35 @@ static int blite_pull_sample(GstElement *sink, guint64 timeout_ns, GstSample **o
 
 static void blite_sample_unref(GstSample *s) { gst_sample_unref(s); }
 
+// Copies the luma plane of a planar YUV or GRAY8 sample into *out (g_free
+// it). Returns 0 for other formats or if it can't be mapped.
+static int blite_sample_luma(GstSample *s, guint8 **out, int *w, int *h, int *stride) {
+	GstCaps *caps = gst_sample_get_caps(s);
+	GstBuffer *buf = gst_sample_get_buffer(s);
+	GstVideoInfo info;
+	if (caps == NULL || buf == NULL || !gst_video_info_from_caps(&info, caps)) {
+		return 0;
+	}
+	switch (GST_VIDEO_INFO_FORMAT(&info)) {
+	case GST_VIDEO_FORMAT_GRAY8: case GST_VIDEO_FORMAT_I420: case GST_VIDEO_FORMAT_NV12:
+		break;
+	default:
+		return 0;
+	}
+	GstVideoFrame f;
+	if (!gst_video_frame_map(&f, &info, buf, GST_MAP_READ)) {
+		return 0;
+	}
+	*w = GST_VIDEO_FRAME_COMP_WIDTH(&f, 0);
+	*h = GST_VIDEO_FRAME_COMP_HEIGHT(&f, 0);
+	*stride = GST_VIDEO_FRAME_COMP_STRIDE(&f, 0);
+	gsize n = (gsize)(*stride) * (gsize)(*h);
+	*out = g_malloc(n);
+	memcpy(*out, GST_VIDEO_FRAME_COMP_DATA(&f, 0), n);
+	gst_video_frame_unmap(&f);
+	return 1;
+}
+
 // Pushes the frame of s to an appsrc (again), sharing its memory: without
 // timestamps, so a do-timestamp appsrc stamps it with the time now, lasting
 // dur, in s's caps at fps frames a second.
@@ -645,6 +674,21 @@ func (e *Element) PullSample(timeout time.Duration) (*Sample, error) {
 		return nil, ErrTimeout
 	}
 	return nil, ErrEOS
+}
+
+// Luma copies s's luma plane (GRAY8, I420 or NV12 only): w x h pixels,
+// stride bytes per row.
+func (s *Sample) Luma() (y []byte, w, h, stride int, ok bool) {
+	var (
+		data         *C.guint8
+		cw, ch, cstr C.int
+	)
+	if C.blite_sample_luma(s.s, &data, &cw, &ch, &cstr) != 1 {
+		return nil, 0, 0, 0, false
+	}
+	y = C.GoBytes(unsafe.Pointer(data), cstr*ch)
+	C.g_free(C.gpointer(data))
+	return y, int(cw), int(ch), int(cstr), true
 }
 
 // Free releases s (nil is fine).

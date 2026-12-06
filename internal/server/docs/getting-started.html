@@ -39,10 +39,10 @@
 <p><em>Share options</em> also has an <em>Advanced...</em> section with more sources (all screens combined, a test pattern, or nothing, to only watch), a custom frame rate, and the session's security:</p>
 <ul>
   <li><strong>Require a password</strong>: the session gets a password you choose. Without one, the session is open to anyone who has the link. Either way the link carries everything needed to join, so only send it to people you want in.</li>
-  <li><strong>Encrypt end to end</strong> (on by default): each sender encrypts its video and audio with keys that only people in the room get, so a TURN server passing them on can't read them; a relay is a room member and can. Everyone in the room needs build 72 or newer: the server turns older versions away instead of letting them in unencrypted. If you turn it off, everyone in the room sees <em>Not end-to-end encrypted</em> next to the room code.</li>
+  <li><strong>Encrypt end to end</strong> (on by default): each sender encrypts its video and audio with keys that only people in the room get, so a TURN server passing them on can't read them; a relay is a room member and can. Everyone in the room needs build 72 or newer: the server turns older versions away instead of letting them in unencrypted. If you turn it off, the session starts unencrypted: everyone sees <em>Not end-to-end encrypted</em> next to the room code and a warning in the call. The owner can still turn encryption on later; once a session is encrypted, it stays encrypted.</li>
 </ul>
 <p>A password or turned-off encryption shows as a small tag on the card, so you see it before you go live. Both apply when you start a new session.</p>
-<p>If you use Discord, you can also go live straight in your voice channel: see <a href="/docs/discord">Discord</a>. Until Discord approves the Bellion app, this works only for a few people added as testers.</p>
+<p>If you use Discord, you can also go live straight in your voice channel: see <a href="/docs/discord">Discord</a>.</p>
 
 <h2>4. Watch someone</h2>
 <p>Click the share link someone sent you. Your browser opens a page that hands the link to Bellion Share (on its first use it may ask whether to open the app). If nothing opens, make sure Bellion Share is installed and running, then click the link again. On an Android phone, the page offers <strong>Open in Bellion Share for Android</strong> and a link to get the app.</p>
@@ -56,7 +56,7 @@
   <figcaption>The call window: the room, your share controls, and everyone in the call.</figcaption>
 </figure>
 <ul>
-  <li>The top shows the room code and whether the call is <strong>end-to-end encrypted</strong>. <strong>Copy link</strong> copies the link again to invite more people; <strong>Leave</strong> ends your part in the call.</li>
+  <li>The top shows the room code and whether the call is <strong>end-to-end encrypted</strong>. So does the padlock at the bottom right: closed means encrypted, open means not. If you own an unencrypted session, your padlock is white: click it to turn encryption on for everyone. It can't be turned off again, and it only works once everyone runs build 72 or newer (the app tells you who doesn't). <strong>Copy link</strong> copies the link again to invite more people; <strong>Leave</strong> ends your part in the call.</li>
   <li><strong>Go live: main monitor / Stop sharing</strong> starts or stops your share; <em>Share a window...</em> (or <em>Share something else...</em>) picks what you share, and <em>Share options...</em> changes the quality and sound.</li>
   <li><strong>People</strong> lists you and everyone else, with their connection and the quality you get from them. Click someone to open their panel: their volume (up to 200%), mute, their video quality and connection details. The eye next to each person who shares starts or stops watching them, and the speaker next to it mutes them for you; it glows while they talk.</li>
   <li>At the bottom of the People list: <em>Volunteer as relay</em> and <em>About relays</em> on the left (see <a href="/docs/relays">Relays</a>); on the right, the music note turns the app's sounds on or off, and the eye with play or stop sets whether new streams open automatically.</li>

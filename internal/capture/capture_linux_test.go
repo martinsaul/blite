@@ -3,7 +3,9 @@ package capture
 import (
 	"encoding/binary"
 	"os"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/jezek/xgb"
 	"github.com/jezek/xgb/xproto"
@@ -105,5 +107,28 @@ func TestListSkipsDesktop(t *testing.T) {
 	}
 	if len(wins) != 1 || wins[0] != "Notes" {
 		t.Fatalf("windows %q, want only Notes (window %#x)", wins, app)
+	}
+}
+
+func TestCleanTitle(t *testing.T) {
+	for in, want := range map[string]string{
+		" Editor - notes.txt ":               "Editor - notes.txt",
+		"a\x00b\x1b[31mc\x7fd\u0085e\u009bf": "ab[31mcdef",
+		"line\nbreak\ttab":                   "linebreaktab",
+		"bad\xffutf8":                        "bad\uFFFDutf8",
+		"Größe ✓":                            "Größe ✓",
+	} {
+		if got := cleanTitle(in); got != want {
+			t.Errorf("cleanTitle(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// Capped at maxTitle bytes, on a rune boundary.
+	long := strings.Repeat("a", maxTitle-1) + "ä" + "tail"
+	got := cleanTitle(long)
+	if got != strings.Repeat("a", maxTitle-1) || !utf8.ValidString(got) {
+		t.Errorf("long title cut to %d bytes: %q", len(got), got[len(got)-4:])
+	}
+	if got := cleanTitle(strings.Repeat("x", 4096)); len(got) != maxTitle {
+		t.Errorf("long title is %d bytes", len(got))
 	}
 }

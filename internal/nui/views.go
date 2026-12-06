@@ -384,6 +384,7 @@ type callView struct {
 	sounds     *iconToggle
 	autoWatch  *iconToggle
 	qr         *iconToggle
+	padlock    *iconToggle // bottom right: encryption; the owner's open one turns it on
 }
 
 func newCall(u *UI) *callView {
@@ -453,12 +454,13 @@ func newCall(u *UI) *callView {
 	v.autoWatch.aspect = 38.0 / 24
 	v.qr = newIconToggle(u.tips, qrWhiteRes, u.qrDialog)
 	v.qr.meaning = i18n.L("Show a QR code to join from a phone")
+	v.padlock = newIconToggle(u.tips, padlockOpenGreyRes, nil)
 	relayFooter := container.NewVBox(
 		widget.NewSeparator(),
 		v.relay,
 		container.NewBorder(nil, nil,
 			container.NewHBox(v.relaySw, v.relayLbl, aboutRelays),
-			container.NewHBox(v.qr, v.sounds, v.autoWatch)),
+			container.NewHBox(v.qr, v.sounds, v.autoWatch, v.padlock)),
 	)
 
 	peopleList := container.NewVScroll(container.NewVBox(v.self.root, widget.NewSeparator(), v.alone, v.rows))
@@ -473,6 +475,22 @@ func newCall(u *UI) *callView {
 	top := container.NewVBox(v.notes.box, header, v.warn, shareBar)
 	v.root = container.NewPadded(container.NewBorder(top, nil, nil, nil, v.split))
 	return v
+}
+
+// updatePadlock shows the session's encryption: grey and closed when on;
+// open when off, white and tappable for the owner, who may turn it on.
+func (v *callView) updatePadlock(s *session.State) {
+	switch {
+	case s.Encrypted:
+		v.padlock.onTap = nil
+		v.padlock.Set(padlockGreyRes, i18n.L("End-to-end encrypted"), false)
+	case s.IsOwner:
+		v.padlock.onTap = v.u.encryptTap
+		v.padlock.Set(padlockOpenRes, i18n.L("Not end-to-end encrypted: click to turn encryption on for everyone"), false)
+	default:
+		v.padlock.onTap = nil
+		v.padlock.Set(padlockOpenGreyRes, i18n.L("Not end-to-end encrypted"), false)
+	}
 }
 
 func (v *callView) selectPeer(id string) {
@@ -535,7 +553,16 @@ func (v *callView) update(st app.UIState) {
 		v.lockBadge.SetContent(lockOpenRes, i18n.L("Not end-to-end encrypted"), colWarningBg, colWarning, colWarning)
 	}
 
+	v.updatePadlock(s)
+
 	var warns []string
+	if !s.Encrypted {
+		if s.IsOwner {
+			warns = append(warns, i18n.L("Unencrypted connection: this session isn't end-to-end encrypted. Click the padlock at the bottom right to turn encryption on."))
+		} else {
+			warns = append(warns, i18n.L("Unencrypted connection: this session isn't end-to-end encrypted."))
+		}
+	}
 	if s.Reconnecting {
 		warns = append(warns, i18n.L("Reconnecting to the server... the call continues meanwhile."))
 	}
@@ -668,8 +695,10 @@ func relayText(s *session.State) string {
 		return i18n.L("Everyone sends their video to everyone (full mesh).")
 	}
 	var parts []string
+	me := false // we volunteer
 	for _, e := range s.Relay {
 		if e.Me {
+			me = true
 			parts = append(parts, i18n.N("You relay for {{.Count}} people", e.Children))
 		} else {
 			parts = append(parts, i18n.N("{{.Name}} relays for {{.Count}} people", e.Children, i18n.D{"Name": e.Name}))
@@ -677,12 +706,17 @@ func relayText(s *session.State) string {
 	}
 	for _, e := range s.RelayWaiting {
 		if e.Me {
+			me = true
 			parts = append(parts, i18n.L("You are standing by"))
 		} else {
 			parts = append(parts, i18n.L("{{.Name}} is standing by", i18n.D{"Name": e.Name}))
 		}
 	}
-	return i18n.L("Relays: {{.List}}.", i18n.D{"List": strings.Join(parts, "; ")})
+	text := i18n.L("Relays: {{.List}}.", i18n.D{"List": strings.Join(parts, "; ")})
+	if me && s.UploadTestKbps > 0 {
+		text += " " + i18n.L("Upload test: {{.Rate}}", i18n.D{"Rate": kbps(s.UploadTestKbps)})
+	}
+	return text
 }
 
 // selfRow is our own row at the top of the People list, with the preview eye.
@@ -797,6 +831,11 @@ func newPeerRow(u *UI, id string, onSelect func()) *peerRow {
 	tap := newTapArea(mainBody, onSelect, func(hov bool) {
 		r.hovered = hov
 		r.refreshBg()
+		if tip := relayTip(r.m); hov && tip != "" {
+			u.tips.Show(r.ident, tip)
+		} else {
+			u.tips.Hide(r.ident)
+		}
 	})
 	inner := container.NewBorder(nil, nil, nil, container.NewHBox(r.speaker, r.eye), tap)
 	r.root = container.NewStack(r.bg, container.New(&insetLayout{pad: 6}, inner))
@@ -834,11 +873,14 @@ func (r *peerRow) update(m session.Member) {
 	res, glow := speakerIcon(m)
 	r.speaker.Set(res, speakerTip(m), glow)
 	r.avatar.SetName(m.Name)
-	badge := ""
+	var badges []string
 	if m.Owner {
-		badge = i18n.L("(owner)")
+		badges = append(badges, i18n.L("(owner)"))
 	}
-	r.ident.Set(m.Name, m.Tag, badge, false)
+	if m.Relay {
+		badges = append(badges, i18n.L("Relay"))
+	}
+	r.ident.Set(m.Name, m.Tag, strings.Join(badges, " · "), false)
 	txt, imp := peerStatus(m)
 	r.status.SetText(txt)
 	r.status.Importance = imp
@@ -856,6 +898,14 @@ func (r *peerRow) update(m session.Member) {
 	}
 	r.eye.SetEye(eye)
 	r.eye.SetTip(eyeTip(eye, m.Name))
+}
+
+// relayTip is the person row's tooltip when they relay: for how many.
+func relayTip(m session.Member) string {
+	if !m.Relay {
+		return ""
+	}
+	return i18n.N("Relays video for {{.Count}} people", m.RelayFor)
 }
 
 // speakerIcon is the person row's audio state: white while their audio
@@ -970,19 +1020,6 @@ func linkQuality(m session.Member) (string, widget.Importance) {
 // member avatars and Watch when someone is sharing.
 func (v *lobbyView) updateDiscord(u *UI, d *app.Discord) {
 	dc, ok := u.a.(discordBackend)
-	if ok && d != nil && d.Status == "off" {
-		v.dc.Show()
-		v.dcAvatars.Hide()
-		v.dcTitle.SetText(i18n.L("Discord isn't running on this computer (or not found). Start it to watch or go live in your voice channel."))
-		v.dcSub.Hide()
-		v.dcPrimary.Hide()
-		v.dcSecondary.Hide()
-		if v.live.Importance != widget.HighImportance {
-			v.live.Importance = widget.HighImportance
-			v.live.Refresh()
-		}
-		return
-	}
 	if !ok || d == nil {
 		v.dc.Hide()
 		if v.live.Importance != widget.HighImportance {
@@ -1017,7 +1054,9 @@ func (v *lobbyView) updateDiscord(u *UI, d *app.Discord) {
 		where += " (" + d.Guild + ")"
 	}
 
-	someoneSharing := len(d.Sharers) > 0 || (d.Room != "" && len(d.Sharers) == 0 && len(d.Members) == 0)
+	// Without names (an older server) a count still says someone is in it;
+	// without either we only know there is a room.
+	someoneSharing := len(d.Sharers) > 0 || (d.Room != "" && d.People > 0 && len(d.Sharers) == 0 && len(d.Members) == 0)
 
 	switch {
 	case d.Status == "login":
@@ -1029,9 +1068,6 @@ func (v *lobbyView) updateDiscord(u *UI, d *app.Discord) {
 		v.dcPrimary.SetText(i18n.L("Connect Discord"))
 		v.dcPrimary.SetIcon(theme.LoginIcon())
 		v.dcPriAct = dc.DiscordLogin
-	case d.Status == "waiting":
-		v.dcTitle.SetText(i18n.L("Approve Bellion in the Discord window that just opened."))
-		v.dcPrimary.Hide()
 	case d.Status == "linking":
 		v.dcTitle.SetText(i18n.L("Approve Bellion in the browser tab that just opened."))
 		v.dcPrimary.SetText(i18n.L("Open it again"))

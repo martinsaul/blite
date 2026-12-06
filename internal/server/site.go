@@ -2,19 +2,25 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"embed"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
+	"io"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	molt "moltclient"
 )
 
 //go:embed chrome.html download.html terms.html privacy.html
@@ -243,6 +249,8 @@ type release struct {
 // releases caches the latest release per platform for the download page.
 type releases struct {
 	base, channel string
+	keys          []ed25519.PublicKey // the app's release signing keys
+	log           *slog.Logger
 	mu            sync.Mutex
 	at            time.Time
 	byPlatform    map[string]*release
@@ -257,9 +265,9 @@ var downloads = []struct{ key, pkg, channel, platform string }{
 	{"windows-setup", "blite-setup", "stable", "windows-amd64"},
 }
 
-// get returns the latest releases, refetched at most every 5 minutes. The
-// manifests are signed for the app; this is only a link, so the page doesn't
-// check signatures (the app does, on every update).
+// get returns the latest releases, refetched at most every 5 minutes. Only
+// manifests that verify as the app's updater checks them count; when one
+// doesn't, the page keeps the last verified build for it.
 func (r *releases) get(ctx context.Context) map[string]*release {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -273,28 +281,67 @@ func (r *releases) get(ctx context.Context) map[string]*release {
 		if ch == "" {
 			ch = r.channel
 		}
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/v1/manifest/%s/%s/%s", strings.TrimRight(r.base, "/"), d.pkg, ch, d.platform), nil)
-		res, err := c.Do(req)
-		if err != nil {
+		rel, err := r.fetch(ctx, &c, d.pkg, ch, d.platform)
+		if err == nil {
+			m[d.key] = rel
 			continue
 		}
-		var env struct{ Payload string }
-		err = json.NewDecoder(res.Body).Decode(&env)
-		res.Body.Close()
-		if err != nil || res.StatusCode != http.StatusOK {
+		if errors.Is(err, molt.ErrNoRelease) {
 			continue
 		}
-		b, err := base64.StdEncoding.DecodeString(env.Payload)
-		var rel release
-		if err != nil || json.Unmarshal(b, &rel) != nil || !strings.HasPrefix(rel.URL, "https://") {
-			continue
+		if !errors.Is(err, errFetch) {
+			r.log.Warn("download page: manifest not verified", "package", d.pkg, "platform", d.platform, "err", err)
 		}
-		m[d.key] = &rel
+		if old := r.byPlatform[d.key]; old != nil {
+			m[d.key] = old
+		}
 	}
 	if len(m) > 0 || r.byPlatform == nil {
 		r.byPlatform, r.at = m, time.Now()
 	}
 	return r.byPlatform
+}
+
+// errFetch marks a manifest the page couldn't get (not one that failed
+// verification).
+var errFetch = errors.New("fetching the manifest failed")
+
+// fetch gets one channel manifest and checks it with the app's updater
+// code: a signature by a trusted key, the package, channel and platform it
+// was asked for, and that it hasn't expired.
+func (r *releases) fetch(ctx context.Context, c *http.Client, pkg, ch, platform string) (*release, error) {
+	u := fmt.Sprintf("%s/v1/manifest/%s/%s/%s", strings.TrimRight(r.base, "/"), url.PathEscape(pkg), url.PathEscape(ch), url.PathEscape(platform))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, errors.Join(errFetch, err)
+	}
+	res, err := c.Do(req)
+	if err != nil {
+		return nil, errors.Join(errFetch, err)
+	}
+	defer res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return nil, molt.ErrNoRelease
+	default:
+		return nil, fmt.Errorf("%w: %s", errFetch, res.Status)
+	}
+	var env molt.Envelope
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&env); err != nil {
+		return nil, errors.Join(errFetch, err)
+	}
+	p, err := molt.Verify(env, r.keys)
+	if err == nil {
+		err = p.Check(pkg, ch, platform, time.Now())
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(p.URL, "https://") {
+		return nil, fmt.Errorf("%w: download URL %q is not https", molt.ErrBadSignature, p.URL)
+	}
+	return &release{Platform: p.Platform, Build: int(p.Build), Filename: p.Filename, Size: p.Size, URL: p.URL, Released: p.ReleasedAt}, nil
 }
 
 func (s *Server) handleDownloadPage(w http.ResponseWriter, r *http.Request) {

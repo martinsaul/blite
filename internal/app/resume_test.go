@@ -341,6 +341,9 @@ func TestE2EEDowngradeEnforcedAcrossJoinRejoinAndResume(t *testing.T) {
 	// 2. When Welcome.E2EE is true, bob joins; then if bob's slot is lost and
 	// the server downgrades on rejoinLost, bob refuses to rejoin unencrypted.
 	downgrade.Store(false)
+	mu.Lock()
+	bobSocks := len(downSocks) // bob's from here on: alice keeps hers
+	mu.Unlock()
 	if err := b.JoinLink(ctx, encLink); err != nil {
 		t.Fatalf("JoinLink with marker on honest room: %v", err)
 	}
@@ -359,7 +362,7 @@ func TestE2EEDowngradeEnforcedAcrossJoinRejoinAndResume(t *testing.T) {
 	downgrade.Store(true)
 	srv.Rooms().Leave(code, bobID)
 	mu.Lock()
-	conns := append([]net.Conn(nil), downSocks...)
+	conns := append([]net.Conn(nil), downSocks[bobSocks:]...)
 	mu.Unlock()
 	for _, c := range conns {
 		c.Close()

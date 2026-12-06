@@ -1,5 +1,18 @@
 [
  {
+  "build": 2280,
+  "date": "2026-12-06",
+  "changes": [
+   "Encryption is now fixed for the whole session: a padlock at the bottom right of the People list shows whether the session is end-to-end encrypted, and a warning stays on screen while it isn't. The owner can turn encryption on during a session (it can't be turned off again).",
+   "Relays are marked in the People list, and each video tile says when it comes through a relay. Video a relay re-encodes is checked against the original; if a relay seems to alter it, you're warned and moved to another relay or straight to the sharer.",
+   "Volunteering as a relay runs a short upload test, so fast connections can relay for more people. A new setting lets you accept only original video.",
+   "Discord: connecting now always goes through your browser and works for everyone; the old connection to the Discord app on your computer is gone. A link only takes effect in the app that started it, and only people in a voice channel can start that channel's session.",
+   "Banning someone from a room also blocks their network address for the rest of that room's life.",
+   "The browser control page is now translated into your language.",
+   "Security: the download page checks that updates are signed, the per-user copy of the app is checked before it starts, port mapping trusts the router less blindly, and window titles are cleaned up before they're shown."
+  ]
+ },
+ {
   "build": 2270,
   "date": "2026-11-30",
   "changes": [

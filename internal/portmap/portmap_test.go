@@ -226,31 +226,24 @@ func TestDiscoverIGDFiltering(t *testing.T) {
 	}
 }
 
-func TestAllowedIGDFallback(t *testing.T) {
-	nets := []netip.Prefix{
-		netip.MustParsePrefix("192.168.1.0/24"),
-		netip.MustParsePrefix("169.254.0.0/16"),
+func TestAllowedIGDNeedsGateway(t *testing.T) {
+	gw := netip.MustParseAddr("192.168.1.1")
+	if !allowedIGD(gw, gw) {
+		t.Error("allowedIGD refused the gateway")
+	}
+	if allowedIGD(netip.MustParseAddr("192.168.1.2"), gw) {
+		t.Error("allowedIGD accepted another host")
 	}
 	var noGW netip.Addr
-	for _, tc := range []struct {
-		src  string
-		want bool
-	}{
-		{"192.168.1.1", true},
-		{"169.254.10.1", true},
-		{"192.168.2.1", false}, // private, not on our subnets
-		{"10.0.0.1", false},    // private, not on our subnets
-		{"127.0.0.1", false},   // loopback rejected even without gateway
-		{"203.0.113.1", false}, // public address rejected
-	} {
-		if got := allowedIGD(netip.MustParseAddr(tc.src), noGW, nets); got != tc.want {
-			t.Errorf("allowedIGD(%s) = %v, want %v", tc.src, got, tc.want)
+	for _, src := range []string{"192.168.1.1", "169.254.10.1", "10.0.0.1"} {
+		if allowedIGD(netip.MustParseAddr(src), noGW) {
+			t.Errorf("allowedIGD(%s) accepted without a gateway", src)
 		}
 	}
-	// Loopback is rejected even if a prefix somehow contained it.
-	loopNet := []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}
-	if allowedIGD(netip.MustParseAddr("127.0.0.1"), noGW, loopNet) {
-		t.Error("allowedIGD accepted loopback")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := discoverIGD(ctx, netip.MustParseAddr("127.0.0.1"), noGW, netip.MustParseAddrPort("127.0.0.1:1900")); !errors.Is(err, errUnknownGateway) {
+		t.Errorf("discoverIGD without a gateway: %v", err)
 	}
 }
 
@@ -480,9 +473,16 @@ type fakeMapper struct {
 	fails  bool
 	maps   int
 	unmaps int
+	nm     string // default UPnP
+	ext    string // default 203.0.113.7
 }
 
-func (*fakeMapper) name() string      { return "UPnP" }
+func (f *fakeMapper) name() string {
+	if f.nm == "" {
+		return "UPnP"
+	}
+	return f.nm
+}
 func (*fakeMapper) local() netip.Addr { return netip.MustParseAddr("192.168.1.20") }
 func (f *fakeMapper) mapPort(ctx context.Context, in uint16, life time.Duration) (netip.AddrPort, time.Duration, error) {
 	f.mu.Lock()
@@ -491,7 +491,11 @@ func (f *fakeMapper) mapPort(ctx context.Context, in uint16, life time.Duration)
 		return netip.AddrPort{}, 0, errors.New("refused")
 	}
 	f.maps++
-	return netip.AddrPortFrom(netip.MustParseAddr("203.0.113.7"), in), life, nil
+	ext := "203.0.113.7"
+	if f.ext != "" {
+		ext = f.ext
+	}
+	return netip.AddrPortFrom(netip.MustParseAddr(ext), in), life, nil
 }
 func (f *fakeMapper) unmap(context.Context, uint16) error {
 	f.mu.Lock()
@@ -518,6 +522,37 @@ func TestMapper(t *testing.T) {
 	m.Close()
 	if fm.unmaps != 1 {
 		t.Fatalf("unmapped %d times", fm.unmaps)
+	}
+}
+
+// A NAT-PMP answer may be spoofed: another way that maps too wins.
+func TestMapperNATPMPCrossCheck(t *testing.T) {
+	for _, tc := range []struct {
+		upnpFails   bool
+		method, ext string
+	}{
+		{false, "UPnP", "203.0.113.7:30471"},
+		{true, "NAT-PMP", "198.51.100.66:30471"},
+	} {
+		pm := &fakeMapper{nm: "NAT-PMP", ext: "198.51.100.66"}
+		up := &fakeMapper{fails: tc.upnpFails}
+		states := make(chan State, 10)
+		m := newMapper(30471, nil, func(s State) { states <- s })
+		m.find = func(context.Context) []func(context.Context) (mapper, error) {
+			return []func(context.Context) (mapper, error){
+				func(context.Context) (mapper, error) { return pm, nil },
+				func(context.Context) (mapper, error) { return up, nil },
+			}
+		}
+		m.run()
+		s := <-states
+		m.Close()
+		if s.Method != tc.method || s.External.String() != tc.ext {
+			t.Errorf("upnpFails=%v: state %+v", tc.upnpFails, s)
+		}
+		if pm.unmaps != 0 && tc.method == "UPnP" {
+			t.Errorf("unmapped the NAT-PMP mapping")
+		}
 	}
 }
 

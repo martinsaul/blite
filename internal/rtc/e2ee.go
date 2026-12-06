@@ -1,11 +1,15 @@
 package rtc
 
 import (
+	"cmp"
 	"errors"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"blite/internal/e2ee"
+	"blite/internal/proto"
 )
 
 // End-to-end media encryption, when the room has it on
@@ -22,10 +26,18 @@ import (
 //   - When a member leaves, everyone makes a new sender key, hands it out,
 //     and switches to it after keySwitchDelay, so the one who left can't
 //     decrypt what follows. Old keys stay usable for keyGrace.
+//   - When the owner turns encryption on mid-session (upgrade), everyone
+//     exchanges keys as on joining. Once we hold every member's exchange
+//     key (or after kxWait) and keySwitchDelay has passed, we encrypt what
+//     we send. Meanwhile a sender's plain frames still play, until its
+//     first encrypted frame arrives or plainWait runs out: after that, a
+//     relay can't slip plain frames in.
 
 var (
 	keySwitchDelay = time.Second
 	keyGrace       = 5 * time.Second
+	kxWait         = 5 * time.Second
+	plainWait      = 30 * time.Second
 )
 
 // kxMsg carries a member's exchange key and its identity signature.
@@ -53,12 +65,20 @@ type crypt struct {
 	kids    map[string]map[uint32]bool // member -> key ids of its sender keys we hold
 
 	switchDelay, grace time.Duration // keySwitchDelay and keyGrace when made
+
+	sending atomic.Bool // we encrypt what we send
+	// Upgrade changeover: until plainUntil (zero: no changeover), frames
+	// that don't decrypt play as plain unless their sender's encrypted
+	// frames already arrived (sealed, by changeoverKey).
+	plainUntil time.Time
+	sealed     map[string]bool
 }
 
 func newCrypt(me string) *crypt {
 	c := &crypt{me: me, ex: e2ee.NewExchange(), ring: e2ee.NewKeyring(), cur: e2ee.NewSenderKey(),
 		peerKX: map[string]string{}, kxSent: map[string]bool{}, pending: map[string]string{}, kids: map[string]map[uint32]bool{},
 		switchDelay: keySwitchDelay, grace: keyGrace}
+	c.sending.Store(true)
 	c.addKID(me, c.cur.KID)
 	c.ring.AddFor(me, c.cur.KID, c.cur.Key) // we decode our own frames too (a relay's renditions loop back in tests)
 	return c
@@ -89,6 +109,32 @@ func (c *crypt) retireAll(member string, grace time.Duration) {
 	delete(c.kids, member)
 }
 
+// changeoverKey names who sealed a frame from origin: origin itself, or
+// the relay transcoding it.
+func changeoverKey(origin, transcoder string) string { return origin + "/" + transcoder }
+
+// plainOK reports whether a frame from `from` that didn't decrypt may play
+// as plain (upgrade changeover only).
+func (c *crypt) plainOK(from string) bool {
+	if c.plainUntil.IsZero() {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.sealed[from] && time.Now().Before(c.plainUntil)
+}
+
+// sawSealed notes that `from` sends encrypted frames: its plain ones no
+// longer play.
+func (c *crypt) sawSealed(from string) {
+	if c.plainUntil.IsZero() {
+		return
+	}
+	c.mu.Lock()
+	c.sealed[from] = true
+	c.mu.Unlock()
+}
+
 func (c *crypt) sender() *e2ee.SenderKey {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -97,7 +143,7 @@ func (c *crypt) sender() *e2ee.SenderKey {
 
 // sendKX sends our exchange key to peer, once.
 func (m *Mesh) sendKX(peer string) {
-	c := m.crypt
+	c := m.crypt.Load()
 	c.mu.Lock()
 	if c.kxSent[peer] {
 		c.mu.Unlock()
@@ -120,7 +166,7 @@ func (m *Mesh) gotKX(peer string, kx kxMsg) {
 		m.opt.Log.Warn("e2ee: exchange key with a bad signature", "peer", peer)
 		return
 	}
-	c := m.crypt
+	c := m.crypt.Load()
 	c.mu.Lock()
 	c.peerKX[peer] = kx.Pub
 	sealed, waiting := c.pending[peer]
@@ -140,7 +186,7 @@ func (m *Mesh) gotKX(peer string, kx kxMsg) {
 }
 
 func (m *Mesh) sendKey(peer, pub string, k *e2ee.SenderKey) {
-	sealed, err := m.crypt.ex.SealKey(pub, k)
+	sealed, err := m.crypt.Load().ex.SealKey(pub, k)
 	if err != nil {
 		m.opt.Log.Warn("e2ee: sealing key", "peer", peer, "err", err)
 		return
@@ -151,7 +197,7 @@ func (m *Mesh) sendKey(peer, pub string, k *e2ee.SenderKey) {
 // gotKey installs peer's sender key and asks it for a keyframe, since its
 // frames so far were undecryptable.
 func (m *Mesh) gotKey(peer string, k keyMsg) {
-	c := m.crypt
+	c := m.crypt.Load()
 	c.mu.Lock()
 	pub, ok := c.peerKX[peer]
 	if !ok {
@@ -177,7 +223,7 @@ func (m *Mesh) gotKey(peer string, k keyMsg) {
 
 // cryptForget drops a member's exchange key and retires its sender keys.
 func (m *Mesh) cryptForget(peer string, grace time.Duration) {
-	c := m.crypt
+	c := m.crypt.Load()
 	c.mu.Lock()
 	delete(c.peerKX, peer)
 	delete(c.kxSent, peer)
@@ -189,7 +235,7 @@ func (m *Mesh) cryptForget(peer string, grace time.Duration) {
 // cryptRotate makes a new sender key, hands it to our remaining peers and
 // switches to it after keySwitchDelay.
 func (m *Mesh) cryptRotate() {
-	c := m.crypt
+	c := m.crypt.Load()
 	delay, grace := c.switchDelay, c.grace
 	c.mu.Lock()
 	if prev := c.next; prev != nil {
@@ -222,30 +268,164 @@ func (m *Mesh) cryptRotate() {
 // cryptLeft forgets a member that left, retires its keys and replaces
 // ours.
 func (m *Mesh) cryptLeft(peer string) {
-	m.cryptForget(peer, m.crypt.grace)
+	m.cryptForget(peer, m.crypt.Load().grace)
 	m.cryptRotate()
 }
 
+// gotEncrypted follows the room's encryption as the server states it: on
+// turns it on mid-session; off once it is on is a downgrade, which we
+// report and never follow.
+func (m *Mesh) gotEncrypted(on bool) {
+	switch {
+	case on:
+		m.encryptNow()
+	case m.crypt.Load() != nil:
+		m.opt.Log.Warn("e2ee: the server says the encrypted room is no longer encrypted")
+		if m.opt.OnE2EEDowngrade != nil {
+			m.opt.OnE2EEDowngrade()
+		}
+	}
+}
+
+// encryptNow turns encryption on mid-session (the owner upgraded the
+// room): exchange keys with every member, then encrypt what we send. A
+// room that is encrypted already stays as it is.
+func (m *Mesh) encryptNow() {
+	c := newCrypt(m.me())
+	c.sending.Store(false)
+	c.plainUntil = time.Now().Add(plainWait)
+	c.sealed = map[string]bool{}
+	if !m.crypt.CompareAndSwap(nil, c) {
+		return
+	}
+	m.opt.Log.Info("e2ee: the room is now encrypted; exchanging keys")
+	m.mu.Lock()
+	members := make([]string, 0, len(m.members))
+	for id := range m.members {
+		members = append(members, id)
+	}
+	early := m.earlyKX
+	m.earlyKX = nil
+	m.mu.Unlock()
+	for _, p := range members {
+		m.sendKX(p)
+	}
+	for p, kx := range early {
+		if m.HasMember(p) {
+			m.gotKX(p, kx)
+		}
+	}
+	go m.startSending(c)
+	if m.opt.OnEncrypted != nil {
+		m.opt.OnEncrypted()
+	}
+}
+
+// startSending switches c to encrypting what we send once we hold every
+// member's exchange key (so they got our sender key) or kxWait passed,
+// plus keySwitchDelay for the key to arrive.
+func (m *Mesh) startSending(c *crypt) {
+	deadline := time.Now().Add(kxWait)
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for !m.haveAllKX(c) && time.Now().Before(deadline) {
+		select {
+		case <-m.done:
+			return
+		case <-tick.C:
+		}
+	}
+	select {
+	case <-m.done:
+		return
+	case <-time.After(c.switchDelay):
+	}
+	c.sending.Store(true)
+	m.opt.Log.Info("e2ee: encrypting what we send")
+}
+
+// haveAllKX reports whether c holds every member's exchange key.
+func (m *Mesh) haveAllKX(c *crypt) bool {
+	m.mu.Lock()
+	members := make([]string, 0, len(m.members))
+	for id := range m.members {
+		members = append(members, id)
+	}
+	m.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, id := range members {
+		if c.peerKX[id] == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// stashKX keeps a member's exchange key that came before the room's
+// upgrade reached us (one per member), for encryptNow.
+func (m *Mesh) stashKX(peer string, kx kxMsg) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.earlyKX == nil {
+		m.earlyKX = map[string]kxMsg{}
+	}
+	m.earlyKX[peer] = kx
+}
+
+// namesOf maps peer IDs to member names (the ID if we don't know it).
+func (m *Mesh) namesOf(ids []string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, cmp.Or(m.names[id], id))
+	}
+	return out
+}
+
+// CantEncrypt names the members whose builds can't encrypt end to end (the
+// server refuses to encrypt the room while they are in it).
+func (m *Mesh) CantEncrypt() []string {
+	m.mu.Lock()
+	var ids []string
+	for id := range m.members {
+		if m.builds[id] < proto.E2EEBuild {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.Unlock()
+	slices.Sort(ids)
+	return m.namesOf(ids)
+}
+
+// Encrypt (owner) asks the server to turn on end-to-end encryption for the
+// room; OnEncrypted or OnEncryptRefused follows.
+func (m *Mesh) Encrypt() error { return m.sig.Encrypt() }
+
 // encVideo and encAudio encrypt what we send, when the room is encrypted.
 func (m *Mesh) encVideo(au []byte) []byte {
-	if m.crypt == nil {
+	c := m.crypt.Load()
+	if c == nil || !c.sending.Load() {
 		return au
 	}
-	return m.crypt.sender().EncryptVideo(au)
+	return c.sender().EncryptVideo(au)
 }
 
 func (m *Mesh) encAudio(f []byte) []byte {
-	if m.crypt == nil {
+	c := m.crypt.Load()
+	if c == nil || !c.sending.Load() {
 		return f
 	}
-	return m.crypt.sender().EncryptAudio(f)
+	return c.sender().EncryptAudio(f)
 }
 
 // decVideo and decAudio decrypt what we received for origin; ok false = drop it.
 // Video arriving via a relay may be sealed with the relay's sender key when we
 // asked that relay to transcode origin's stream (transcoder != "").
 func (m *Mesh) decVideo(origin, transcoder string, au []byte) ([]byte, bool) {
-	if m.crypt == nil {
+	c := m.crypt.Load()
+	if c == nil {
 		return au, true
 	}
 	var (
@@ -253,27 +433,35 @@ func (m *Mesh) decVideo(origin, transcoder string, au []byte) ([]byte, bool) {
 		err error
 	)
 	if transcoder != "" {
-		out, err = m.crypt.ring.DecryptVideoFromAny(au, origin, transcoder)
+		out, err = c.ring.DecryptVideoFromAny(au, origin, transcoder)
 	} else {
-		out, err = m.crypt.ring.DecryptVideoFrom(origin, au)
+		out, err = c.ring.DecryptVideoFrom(origin, au)
 	}
-	if err != nil {
-		m.logDecrypt(err)
-		return nil, false
-	}
-	return out, true
+	return m.opened(c, changeoverKey(origin, transcoder), au, out, err)
 }
 
 func (m *Mesh) decAudio(origin string, f []byte) ([]byte, bool) {
-	if m.crypt == nil {
+	c := m.crypt.Load()
+	if c == nil {
 		return f, true
 	}
-	out, err := m.crypt.ring.DecryptAudioFrom(origin, f)
-	if err != nil {
-		m.logDecrypt(err)
-		return nil, false
+	out, err := c.ring.DecryptAudioFrom(origin, f)
+	return m.opened(c, changeoverKey(origin, ""), f, out, err)
+}
+
+// opened finishes decVideo and decAudio: what decrypted plays; what
+// didn't plays as plain during an upgrade's changeover (plainOK), else is
+// dropped.
+func (m *Mesh) opened(c *crypt, from string, in, out []byte, err error) ([]byte, bool) {
+	if err == nil {
+		c.sawSealed(from)
+		return out, true
 	}
-	return out, true
+	if c.plainOK(from) {
+		return in, true
+	}
+	m.logDecrypt(err)
+	return nil, false
 }
 
 var decryptLog struct {
@@ -300,16 +488,23 @@ func (m *Mesh) logDecrypt(err error) {
 	}
 }
 
+// Sealing reports whether we encrypt what we send (after an upgrade, once
+// the key exchange is done).
+func (m *Mesh) Sealing() bool {
+	c := m.crypt.Load()
+	return c != nil && c.sending.Load()
+}
+
 // Encrypted reports whether the room's media is encrypted end to end.
-func (m *Mesh) Encrypted() bool { return m.crypt != nil }
+func (m *Mesh) Encrypted() bool { return m.crypt.Load() != nil }
 
 // ForgetKeysOf drops every sender key we hold from peer (tests: what a
 // member without the keys sees).
 func (m *Mesh) ForgetKeysOf(peer string) {
-	if m.crypt == nil {
+	c := m.crypt.Load()
+	if c == nil {
 		return
 	}
-	c := m.crypt
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.retireAll(peer, 0)

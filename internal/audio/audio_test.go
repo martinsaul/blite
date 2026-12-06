@@ -60,3 +60,17 @@ func TestIsVoiceApp(t *testing.T) {
 		t.Error("any of the names counts")
 	}
 }
+
+func TestCapSessions(t *testing.T) {
+	pids := make([]int, maxSessionSources+5)
+	for i := range pids {
+		pids[i] = 100 + i
+	}
+	if kept, capped := capSessions(pids[:3]); len(kept) != 3 || capped {
+		t.Fatalf("3 sessions: kept %d, capped %v", len(kept), capped)
+	}
+	kept, capped := capSessions(pids)
+	if len(kept) != maxSessionSources || !capped || kept[0] != 100 {
+		t.Fatalf("%d sessions: kept %d, capped %v", len(pids), len(kept), capped)
+	}
+}

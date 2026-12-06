@@ -32,7 +32,7 @@
 <ol>
   <li>Join the call as usual.</li>
   <li>At the bottom of the People list, switch on <strong>Volunteer as relay</strong>.</li>
-  <li>Check the line just above it: it should say <em>Relays: You relay for 4 people.</em> (the number is how many people you serve), or <em>You are standing by</em> if the room doesn't need you yet.</li>
+  <li>Check the line just above it: it should say <em>Relays: You relay for 4 people.</em> (the number is how many people you serve), or <em>You are standing by</em> if the room doesn't need you yet. A few seconds later it adds your upload as the server measured it: <em>Upload test: 38.2 Mbit/s</em>.</li>
 </ol>
 <p>To stop, switch it off again (it reads <strong>Stop relaying</strong>, or <strong>Leave the relay queue</strong> while standing by). Your members move to another relay, or back to full mesh.</p>
 <div class="note">
@@ -68,7 +68,7 @@
   <tr><td><code>-source none</code></td><td>Shares nothing. Required: without it the relay tries to share its screen, and on a machine without a display it stops right away.</td></tr>
   <tr><td><code>-view none</code></td><td>Shows and plays nothing (no windows, no decoding). Needed on a machine without a display.</td></tr>
   <tr><td><code>-name NAME</code></td><td>How it shows in the People list (default: two random words, e.g. Quiet Otter).</td></tr>
-  <tr><td><code>-relay-upload-kbps N</code></td><td>Its upload in kbit/s (Mbit/s &times; 1000). The server uses it to decide how many members it serves, and the relay never sends faster than this. See <a href="#upload">How much upload do I need?</a></td></tr>
+  <tr><td><code>-relay-upload-kbps N</code></td><td>Its upload limit in kbit/s (Mbit/s &times; 1000): the relay never sends faster than this, and serves no more members than this carries (the server's speed test decides how many it can). See <a href="#upload">How much upload do I need?</a></td></tr>
   <tr><td><code>-udp-port N</code></td><td>The UDP port for all its connections (default 30471; if that's taken, the next free one). See <a href="#troubleshooting">Troubleshooting</a>.</td></tr>
 </table>
 <div class="note">
@@ -137,17 +137,24 @@ WantedBy=multi-user.target</code></pre>
   <tr><td>not known yet</td><td>4</td></tr>
 </table>
 <ul>
-  <li><strong>In the app</strong> the relay's upload isn't known at first, so it serves 4; once it has sent more, the server uses the most it has seen (never fewer than 4).</li>
-  <li><strong>A dedicated or hosted relay</strong> should set <code>-relay-upload-kbps</code> to its real upload (from a speed test, in kbit/s; round down if it varies). Too high, and it gets more members than it can feed; too low, and it serves fewer and sends slower than it could, because it never sends faster than that.</li>
-  <li>For more members than one relay can serve, add relays: up to 4 relays share a room. With four 100 Mbit/s relays a room can have about 60 people.</li>
+  <li><strong>Only measured upload counts.</strong> When someone volunteers, their app uploads to the server for about 4 seconds and the server times what arrives (again every 30 minutes while they volunteer, and after a reconnect; at most once in 10 minutes). It also knows the most a relay has actually sent, and uses whichever is higher. Until then a relay serves 4, and never fewer than 4 for a measured upload. Through bellion.app the test measures the upload to the nearest Cloudflare site and on to the server, which is close to what a relay can send. An upload someone merely states can't make a relay bigger, since anyone could claim anything, and the server caps any upload at 1 Gbit/s.</li>
+  <li><strong>A dedicated or hosted relay</strong> can set <code>-relay-upload-kbps</code> (in kbit/s) to cap what it sends. That can make it serve fewer members, never more.</li>
+  <li>For more members than one relay can serve, add relays: up to 4 relays share a room.</li>
   <li>Download matters too: a relay receives each stream that someone it serves watches, once.</li>
 </ul>
 
+<h2 id="seen">What a relay sees, and how its video is checked</h2>
+<p>Anyone in the room may relay, and everyone can see who does: relays carry a <em>Relay</em> marker in the People list (hover it: <em>Relays video for 3 people</em>).</p>
+<p>A relay is a member like any other. It sees the video it passes on (as every member can), and for a viewer whose connection can't take the full stream it may decode the video and send a smaller copy it encoded itself. So every video tile says when it comes through a relay: <em>via Sam</em>, or <em>reduced by Sam</em> when Sam re-encodes it.</p>
+<p>The sender's app takes a small fingerprint of the video it sends a few times a second and sends them, signed with its identity key (and in encrypted rooms sealed to you), straight to the people who watch it through a relay, over the signaling connection rather than through the relay. Your app fingerprints what it shows you and compares. Forwarded and honestly re-encoded video matches; if most frames over about 10 seconds don't, the tile warns <em>Sam may be altering this video</em>, your app stops taking Sam's re-encoded copies and asks the server to move you to another relay. The server never puts you back on that relay while there is another. When there is no other, your app connects straight to the sender and takes its video from there, if the sender has upload to spare (by its measured upload); otherwise you stay on that relay and the warning stays.</p>
+<p>When no fingerprints arrive (the sender runs an older build), the tile says <em>via Sam, unverified</em>. To never get re-encoded copies from relays, turn on <em>Only accept original video (no re-encoded copies from relays)</em> under <em>About relays</em> in the People list: you then stay on the sender's own smaller copy when your connection is slow.</p>
+
 <h2 id="check">How to tell it's working</h2>
 <ul>
+  <li>Relays carry a <em>Relay</em> marker in the People list, and video tiles say <em>via</em> the relay's name.</li>
   <li>The line at the bottom of the People list lists the relays and how many people each serves, for example <em>Relays: Group relay relays for 6 people; Sam relays for 4 people; Alex is standing by.</em> Without a relay it says <em>Everyone sends their video to everyone (full mesh).</em></li>
   <li>Click a member in the People list: for people whose video comes through a relay, <em>Network path</em> in their panel shows <em>via</em> the relay's name.</li>
-  <li>A dedicated relay's log shows <code>volunteered as relay</code>, then <code>plan ... relays=[...]</code> lines when the server changes the plan, and per member <code>upKbps</code>, the rate it sends that member.</li>
+  <li>A dedicated relay's log shows <code>volunteered as relay</code>, <code>speed test ... upKbps=...</code> (its upload as the server measured it), then <code>plan ... relays=[...]</code> lines when the server changes the plan, and per member <code>upKbps</code>, the rate it sends that member.</li>
 </ul>
 
 <h2 id="troubleshooting">Troubleshooting</h2>

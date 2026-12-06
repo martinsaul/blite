@@ -8,7 +8,10 @@
 //     SameSite=Strict cookie, and every other route needs the cookie;
 //   - every POST needs the X-Blite: 1 header, which a cross-site page can't send
 //     without a CORS preflight we never answer;
-//   - a second `blite` process (a blite:// link) uses the token as a bearer.
+//   - a second `blite` process (a blite:// link) uses the token as a bearer;
+//   - GET /discord-done is the one route without the cookie: the browser
+//     comes back there from linking Discord, and the app only acts on the
+//     link it started.
 package ui
 
 import (
@@ -19,6 +22,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"html"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -26,6 +31,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"blite/internal/i18n"
 )
 
 //go:embed web
@@ -81,6 +88,9 @@ type Backend interface {
 	Pin(id string) error
 	// SetAutoWatch sets "Start watching new streams automatically" (kept on disk).
 	SetAutoWatch(on bool) error
+	// SetOriginalOnly sets "Only accept original video (no re-encoded
+	// copies from relays)" (kept on disk).
+	SetOriginalOnly(on bool) error
 	// SetPlaySounds sets "Play sounds" (kept on disk).
 	SetPlaySounds(on bool) error
 	// SetVoiceInSystem sets whether whole-system share audio includes
@@ -107,8 +117,15 @@ type Backend interface {
 	Transfer(id string) error
 	// Kick (room owner) removes member id; ban keeps them out.
 	Kick(id string, ban bool) error
+	// Encrypt (room owner) turns on end-to-end encryption for everyone,
+	// for good.
+	Encrypt() error
 	// ShowUI brings the native window to the front (a second launch).
 	ShowUI()
+	// DiscordDone finishes linking Discord with the code the browser
+	// brought back; it returns the text for the browser tab and whether
+	// the link was ours.
+	DiscordDone(ctx context.Context, state, code string) (string, bool)
 	// Subscribe returns a channel that receives a value on every state change.
 	Subscribe() (<-chan struct{}, func())
 }
@@ -140,6 +157,7 @@ func Start(be Backend, port int, log *slog.Logger) (*Server, error) {
 	mux.HandleFunc("GET /{$}", s.index(files))
 	mux.Handle("GET /static/", s.authed(http.StripPrefix("/static/", files)))
 	mux.Handle("GET /api/state", s.authed(http.HandlerFunc(s.state)))
+	mux.Handle("GET /api/i18n", s.authed(http.HandlerFunc(s.messages)))
 	mux.Handle("GET /api/events", s.authed(http.HandlerFunc(s.events)))
 	mux.Handle("POST /api/create", s.authed(s.post(s.create)))
 	mux.Handle("POST /api/join", s.authed(s.post(s.join)))
@@ -223,6 +241,15 @@ func Start(be Backend, port int, log *slog.Logger) (*Server, error) {
 			return err
 		}
 		return s.be.SetAutoWatch(b.On)
+	})))
+	mux.Handle("POST /api/originalonly", s.authed(s.post(func(r *http.Request) error {
+		var b struct {
+			On bool `json:"on"`
+		}
+		if err := decode(r, &b); err != nil {
+			return err
+		}
+		return s.be.SetOriginalOnly(b.On)
 	})))
 	mux.Handle("POST /api/sounds", s.authed(s.post(func(r *http.Request) error {
 		var b struct {
@@ -336,6 +363,8 @@ func Start(be Backend, port int, log *slog.Logger) (*Server, error) {
 		}
 		return s.be.Kick(b.ID, b.Ban)
 	})))
+	mux.Handle("POST /api/encrypt", s.authed(s.post(func(*http.Request) error { return s.be.Encrypt() })))
+	mux.HandleFunc("GET /discord-done", s.discordDone)
 	mux.Handle("POST /api/show", s.authed(s.post(func(*http.Request) error { s.be.ShowUI(); return nil })))
 	mux.Handle("POST /api/update/dismiss", s.authed(s.post(func(*http.Request) error { s.be.DismissUpdateResult(); return nil })))
 	mux.Handle("POST /api/recent/probe", s.authed(s.post(func(*http.Request) error { s.be.ProbeRecentRooms(); return nil })))
@@ -425,6 +454,20 @@ func (s *Server) index(files http.Handler) http.HandlerFunc {
 	}
 }
 
+// discordDone is where the server sends the browser after Discord's
+// consent page: the app finishes the link it started, if this is it.
+func (s *Server) discordDone(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	msg, ok := s.be.DiscordDone(r.Context(), q.Get("state"), q.Get("code"))
+	status := http.StatusOK
+	if !ok {
+		status = http.StatusBadRequest
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	io.WriteString(w, `<!doctype html><html><head><meta charset="utf-8"><title>Bellion Share</title></head><body><p>`+html.EscapeString(msg)+`</p></body></html>`)
+}
+
 func (s *Server) post(f func(r *http.Request) error) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Blite") != "1" {
@@ -433,7 +476,7 @@ func (s *Server) post(f func(r *http.Request) error) http.Handler {
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 		if err := f(r); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": i18n.Msg(err.Error())})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": s.be.State()})
@@ -454,7 +497,16 @@ func decode(r *http.Request, v any) error {
 }
 
 func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
+	// The page reloads its strings when the app's language changes.
+	w.Header().Set("Content-Language", i18n.Current())
 	writeJSON(w, http.StatusOK, s.be.State())
+}
+
+// messages is the page's strings: the app's language and its catalog.
+func (s *Server) messages(w http.ResponseWriter, _ *http.Request) {
+	tag, msgs := i18n.Catalog()
+	l, _ := i18n.Lookup(tag)
+	writeJSON(w, http.StatusOK, map[string]any{"lang": tag, "rtl": l.RTL, "messages": msgs})
 }
 
 // events streams "change" server-sent events so the page refreshes its state.

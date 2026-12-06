@@ -25,11 +25,12 @@ import (
 
 // Sharer holds the selection; the capture description follows it.
 type Sharer struct {
-	mu    sync.Mutex
-	sel   Selection
-	shown shareLog
-	log   *slog.Logger
-	voice string // the voice apps whole-system sharing last left out
+	mu     sync.Mutex
+	sel    Selection
+	shown  shareLog
+	log    *slog.Logger
+	voice  string // the voice apps whole-system sharing last left out
+	capped bool   // told that whole-system sharing left sessions out
 }
 
 // NewSharer: log (nil = none) gets the processes each selection captures.
@@ -153,6 +154,16 @@ func (s *Sharer) systemPIDs() ([]int, bool) {
 		}
 	}
 	sort.Ints(keep)
+	keep, capped := capSessions(keep)
+	if capped {
+		s.mu.Lock()
+		first := !s.capped
+		s.capped = true
+		s.mu.Unlock()
+		if first {
+			s.log.Warn("whole-system audio: too many audio sessions, leaving some out", "max", maxSessionSources)
+		}
+	}
 	s.noteVoice(voice)
 	return keep, len(voice) > 0
 }

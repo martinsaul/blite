@@ -205,6 +205,49 @@ func (a *App) recordRecent(server, code, password string, encrypted bool) {
 	a.mu.Unlock()
 }
 
+// recentServerLocked is server as recent entries keep it.
+func (a *App) recentServerLocked(server string) string {
+	if server == "" {
+		return a.cfg.Server
+	}
+	if n, err := session.NormalizeServer(server); err == nil {
+		return n
+	}
+	return server
+}
+
+// seenEncrypted reports whether room code on server was encrypted when we
+// were last in it. A room never goes back to plain, so joining it again
+// expects encryption.
+func (a *App) seenEncrypted(server, code string) bool {
+	code = normalizeRecentCode(code)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	server = a.recentServerLocked(server)
+	for _, e := range a.recent {
+		if e.code == code && sameRecentServer(e.server, server) {
+			return e.encrypted
+		}
+	}
+	return false
+}
+
+// markRecentEncrypted notes that a recent room is encrypted now (its owner
+// turned encryption on while we were in it).
+func (a *App) markRecentEncrypted(server, code string) {
+	code = normalizeRecentCode(code)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	server = a.recentServerLocked(server)
+	for i, e := range a.recent {
+		if e.code == code && sameRecentServer(e.server, server) && !e.encrypted {
+			a.recent[i].encrypted = true
+			a.saveRecentLocked()
+			return
+		}
+	}
+}
+
 func (a *App) recentStateLocked() []RecentRoom {
 	if len(a.recent) == 0 {
 		return nil

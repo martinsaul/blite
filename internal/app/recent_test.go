@@ -294,12 +294,13 @@ func TestDiscordEnterAndShareChannel(t *testing.T) {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	srv := server.New(server.Config{Log: quiet})
 	srv.Rooms().EmptyGrace = 0
+	srv.SetChannelCheck(func(_, _ string) bool { return true }) // the bot sees everyone in it
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 	ws := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
 
 	// Even when DefaultSource is SourceTest, EnterChannel joins/creates WITHOUT sharing.
-	alice := New(session.Config{Server: ws, Name: "alice", View: media.ViewCount, Log: quiet}, media.SourceTest)
+	alice := New(session.Config{Server: ws, Name: "alice", View: media.ViewCount, Log: quiet, Identity: identity.Ephemeral()}, media.SourceTest)
 	defer alice.Shutdown()
 	alice.setDiscord(func(d *Discord) { d.Status, d.ChannelID = "ready", "555111" })
 
@@ -307,14 +308,14 @@ func TestDiscordEnterAndShareChannel(t *testing.T) {
 	if err := alice.EnterChannel(ctx, "", false); err != nil {
 		t.Fatalf("alice EnterChannel: %v", err)
 	}
-	cr := alice.lookupChannel(ctx, "555111")
+	cr, _ := srv.Rooms().Channel("555111")
 	if cr.Room == "" || !slices.Equal(cr.Members, []string{"alice"}) || len(cr.Sharers) != 0 {
 		t.Fatalf("after EnterChannel expected alice in room without sharing, got %+v", cr)
 	}
 
 	// Bob clicks "Share" (GoLiveInChannel) before his Discord poll even knows cr.Room:
 	// ErrChannelBusy fallback looks up cr.Room and joins Alice's room, sharing SourceTest!
-	bob := New(session.Config{Server: ws, Name: "bob", View: media.ViewCount, Log: quiet}, media.SourceTest)
+	bob := New(session.Config{Server: ws, Name: "bob", View: media.ViewCount, Log: quiet, Identity: identity.Ephemeral()}, media.SourceTest)
 	defer bob.Shutdown()
 	bob.setDiscord(func(d *Discord) { d.Status, d.ChannelID = "ready", "555111" })
 	if err := bob.GoLiveInChannel(ctx, "", false); err != nil {
@@ -322,7 +323,7 @@ func TestDiscordEnterAndShareChannel(t *testing.T) {
 	}
 
 	waitFor(t, "bob sharing in alice's channel room", func() bool {
-		c := alice.lookupChannel(ctx, "555111")
+		c, _ := srv.Rooms().Channel("555111")
 		return len(c.Members) == 2 && slices.Equal(c.Sharers, []string{"bob"})
 	})
 }

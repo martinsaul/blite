@@ -99,6 +99,9 @@ func TestAndroidUnavailable(t *testing.T) {
 		"missing":    "",
 		"not json":   "<html>",
 		"incomplete": `{"versionName":"0.1.0","versionCode":3,"url":"http://insecure.example/x.apk"}`,
+		"other host": strings.Replace(testAndroidManifest, "https://bellion.app/", "https://evil.example/", 1),
+		"look-alike": strings.Replace(testAndroidManifest, "https://bellion.app/", "https://bellion.app.evil.example/", 1),
+		"traversal":  strings.Replace(testAndroidManifest, "/download/android/", "/download/../x/", 1),
 	} {
 		var body atomic.Value
 		var fetches atomic.Int32

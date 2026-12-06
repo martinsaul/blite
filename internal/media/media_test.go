@@ -223,3 +223,19 @@ func TestLayersForOpts(t *testing.T) {
 		t.Fatalf("720p share with 720p floor should not run duplicate LOW, got %+v", ls720Floor[Low])
 	}
 }
+
+// Stop frees the frame counters, the encoders' one too.
+func TestStopFreesCounters(t *testing.T) {
+	Init()
+	src, _, err := StartVideoSource(SourceTest, "", "", nil, "", "", func(int, AccessUnit) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.OfferedFrames() < 0 {
+		t.Fatal("no offered counter")
+	}
+	src.Stop()
+	if n := src.OfferedFrames(); n != -1 {
+		t.Fatalf("offered counter still there after Stop: %d", n)
+	}
+}

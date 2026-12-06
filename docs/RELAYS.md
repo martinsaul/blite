@@ -50,7 +50,8 @@ the relay sends it on to whoever watches it.
 2. At the bottom of the People list, switch on **Volunteer as relay**.
 3. The line just above it should say *Relays: You relay for 4 people.*
    (how many people you serve), or *You are standing by* if the room doesn't need
-   you yet.
+   you yet. A few seconds later it adds your upload as the server measured it:
+   *Upload test: 38.2 Mbit/s*.
 
 To stop, switch it off again (it reads **Stop relaying**, or **Leave the
 relay queue** while standing by). Volunteer when you have a fast, stable upload (wired helps) and
@@ -99,7 +100,7 @@ list says *Relays: Group relay relays for N people.* Ctrl+C leaves the room clea
 | `-source none` | Share nothing. Required: otherwise it tries to share its screen and, without a display, stops right away |
 | `-view none` | Show and play nothing (no windows, no decoding) |
 | `-name NAME` | Its name in the People list (default: two random words, e.g. Quiet Otter) |
-| `-relay-upload-kbps N` | Its upload in kbit/s: decides how many members it serves; it never sends faster than this |
+| `-relay-upload-kbps N` | Its upload limit in kbit/s: it never sends faster than this, and serves no more members than this carries (the server's speed test decides how many it can) |
 | `-udp-port N` | UDP port for all connections (default 30471, or the next free one) |
 
 Don't add `-relay`: it forces all connections through TURN, and a volunteer
@@ -206,19 +207,60 @@ most 16 members:
 | 105 Mbit/s or more | 16 |
 | not known yet | 4 |
 
-In the app the upload isn't known at first (4 members); later the server uses
-the most it has sent (never fewer than 4). Dedicated and hosted relays should
-set `-relay-upload-kbps` to their real upload from a speed test (round down).
-Up to 4 relays share a room: four 100 Mbit/s relays carry about 60 people.
+The planner only counts upload the server has measured. When someone
+volunteers, their app uploads to the server for about 4 seconds and the
+server times what arrives (again every 30 minutes while they volunteer, and
+after a reconnect; at most once in 10 minutes); it also knows the most a relay
+has actually sent, and uses whichever is higher. Until then a relay serves
+4 members, and never fewer than 4 for a measured upload. Through
+bellion.app the test measures the upload to the nearest Cloudflare site and
+on to the server, which is close to what a relay can send. An upload someone
+merely states can't make a relay bigger, since anyone could claim anything:
+`-relay-upload-kbps` caps what a relay sends and can make it serve fewer
+members, never more. The server also caps any upload at 1 Gbit/s. Up to 4
+relays share a room, so add relays for more people.
+
+## What a relay sees, and how its video is checked
+
+Anyone in the room may relay, and everyone can see who does: relays carry a
+*Relay* marker in the People list (hover it: *Relays video for 3 people*).
+
+A relay is a member like any other. It sees the video it passes on (as every
+member can), and for a viewer whose connection can't take the full stream it
+may decode the video and send a smaller copy it encoded itself. So every
+video tile says when it comes through a relay: *via Sam*, or *reduced by Sam*
+when Sam re-encodes it.
+
+The sender's app takes a small fingerprint of the video it sends a few times
+a second and sends them, signed with its identity key (and in encrypted rooms
+sealed to you), straight to the people who watch it through a relay, over the
+signaling connection rather than through the relay. Your app fingerprints
+what it shows you and compares. Forwarded and honestly re-encoded video
+matches; if most frames over about 10 seconds don't, the tile warns
+*Sam may be altering this video*, your app stops taking Sam's re-encoded
+copies and asks the server to move you to another relay. The server never
+puts you back on that relay while there is another. When there is no other,
+your app connects straight to the sender and takes its video from there, if
+the sender has upload to spare (by its measured upload); otherwise you stay
+on that relay and the warning stays.
+
+When no fingerprints arrive (the sender runs an older build), the tile says
+*via Sam, unverified*. To never get re-encoded copies from relays, turn on
+*Only accept original video (no re-encoded copies from relays)* under
+*About relays* in the People list: you then stay on the sender's own smaller
+copy when your connection is slow.
 
 ## How to tell it's working
 
 - The line at the bottom of the People list: *Relays: Group relay relays for 6 people; Sam
   relays for 4 people; Alex is standing by.* Without a relay: *Everyone sends their
   video to everyone (full mesh).*
+- Relays carry a *Relay* marker in the People list, and video tiles say *via*
+  the relay's name.
 - Click a member in the People list: *Network path* says *via* the relay's name.
-- A dedicated relay logs `volunteered as relay`, `plan ... relays=[...]` and
-  per member `upKbps` (what it sends them).
+- A dedicated relay logs `volunteered as relay`, `speed test ... upKbps=...`
+  (its upload as the server measured it), `plan ... relays=[...]` and per
+  member `upKbps` (what it sends them).
 
 ## Troubleshooting
 

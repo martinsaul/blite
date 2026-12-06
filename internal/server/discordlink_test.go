@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -79,10 +80,20 @@ func (c *followClient) until(ok func(proto.DiscordMsg) bool) proto.DiscordMsg {
 	return proto.DiscordMsg{}
 }
 
-func TestDiscordLinkAndFollow(t *testing.T) {
+const testVerifier = "the-apps-secret-verifier"
+
+// linkReq is an app's link request: its challenge and local UI port.
+func linkReq() proto.DiscordMsg {
+	return proto.DiscordMsg{T: proto.TDiscordLink, CodeChallenge: proto.DiscordChallenge(testVerifier), Port: 4242}
+}
+
+// fakeDiscord serves Discord's token and users/@me endpoints for code
+// "c0de"; exchanges counts token requests.
+func fakeDiscord(t *testing.T, exchanges *atomic.Int32) {
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
+			exchanges.Add(1)
 			r.ParseForm()
 			if r.PostForm.Get("code") != "c0de" || r.PostForm.Get("redirect_uri") != "https://example.test/v1/discord/linked" {
 				http.Error(w, "bad", 400)
@@ -99,15 +110,25 @@ func TestDiscordLinkAndFollow(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer fake.Close()
 	oldTok, oldAPI := discordTokenURL, discordAPI
 	discordTokenURL, discordAPI = fake.URL+"/token", fake.URL
-	defer func() { discordTokenURL, discordAPI = oldTok, oldAPI }()
+	t.Cleanup(func() {
+		discordTokenURL, discordAPI = oldTok, oldAPI
+		fake.Close()
+	})
+}
+
+// noRedirects doesn't follow redirects.
+var noRedirects = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+func TestDiscordLinkAndFollow(t *testing.T) {
+	var exchanges atomic.Int32
+	fakeDiscord(t, &exchanges)
 
 	links := filepath.Join(t.TempDir(), "links.json")
 	s := New(Config{DiscordClientID: "42", DiscordSecret: "shh", DiscordBotToken: "bot",
 		DiscordLinksFile: links, DiscordLinkRedirect: "https://example.test/v1/discord/linked"})
-	s.discord.bot.APIURL = fake.URL // no guilds: nothing to look up
+	s.discord.bot.APIURL = discordAPI // no guilds: nothing to look up
 	srv := httptest.NewServer(s)
 	defer srv.Close()
 
@@ -120,7 +141,7 @@ func TestDiscordLinkAndFollow(t *testing.T) {
 		t.Fatal("active before linking")
 	}
 
-	c.send(proto.DiscordMsg{T: proto.TDiscordLink})
+	c.send(linkReq())
 	st := c.next()
 	u, err := url.Parse(st.LinkURL)
 	if err != nil || u.Host != "discord.com" || u.Query().Get("scope") != "identify" || u.Query().Get("client_id") != "42" {
@@ -128,11 +149,22 @@ func TestDiscordLinkAndFollow(t *testing.T) {
 	}
 	state := u.Query().Get("state")
 
-	// Discord sends the browser back.
-	res, err := http.Get(srv.URL + "/v1/discord/linked?code=c0de&state=" + url.QueryEscape(state))
-	if err != nil || res.StatusCode != 200 {
+	// Discord sends the browser back: on to the app on this computer,
+	// nothing linked yet.
+	res, err := noRedirects.Get(srv.URL + "/v1/discord/linked?code=c0de&state=" + url.QueryEscape(state))
+	if err != nil || res.StatusCode != http.StatusSeeOther {
 		t.Fatalf("callback: %v %v", res.Status, err)
 	}
+	want := "http://127.0.0.1:4242/discord-done?" + url.Values{"state": {state}, "code": {"c0de"}}.Encode()
+	if loc := res.Header.Get("Location"); loc != want {
+		t.Fatalf("callback to %q, want %q", loc, want)
+	}
+	if _, ok := s.discord.links.get(k.Public()); ok || exchanges.Load() != 0 {
+		t.Fatalf("linked by the browser alone (exchanges %d)", exchanges.Load())
+	}
+
+	// The app brings the code back with its verifier.
+	c.send(proto.DiscordMsg{T: proto.TDiscordLinkCode, State: state, Code: "c0de", Verifier: testVerifier})
 	if st := c.next(); !st.Linked || st.User != "Alice" {
 		t.Fatalf("linked state %+v", st)
 	}
@@ -143,8 +175,12 @@ func TestDiscordLinkAndFollow(t *testing.T) {
 		t.Fatalf("links file %s", b)
 	}
 	// The same state can't link twice.
-	if res, _ := http.Get(srv.URL + "/v1/discord/linked?code=c0de&state=" + url.QueryEscape(state)); res.StatusCode != 400 {
+	if res, _ := noRedirects.Get(srv.URL + "/v1/discord/linked?code=c0de&state=" + url.QueryEscape(state)); res.StatusCode != 400 {
 		t.Fatalf("state reused: %s", res.Status)
+	}
+	c.send(proto.DiscordMsg{T: proto.TDiscordLinkCode, State: state, Code: "c0de", Verifier: testVerifier})
+	if st := c.until(func(m proto.DiscordMsg) bool { return m.Error != "" }); st.Error != proto.ErrBadRequest || exchanges.Load() != 1 {
+		t.Fatalf("state reused on the socket: %+v (exchanges %d)", st, exchanges.Load())
 	}
 
 	// The app goes away: no longer followed.
@@ -169,6 +205,79 @@ func TestDiscordLinkAndFollow(t *testing.T) {
 	c2.until(func(m proto.DiscordMsg) bool { return !m.Linked })
 	if s2.discord.active("555") {
 		t.Fatal("active after unlink")
+	}
+}
+
+// TestDiscordLinkNeedsVerifier: a consent sent to someone else links
+// nothing: the code only works with the verifier of the app that asked.
+func TestDiscordLinkNeedsVerifier(t *testing.T) {
+	var exchanges atomic.Int32
+	fakeDiscord(t, &exchanges)
+	s := New(Config{DiscordClientID: "42", DiscordSecret: "shh", DiscordBotToken: "bot", Log: quietLog(),
+		DiscordLinkRedirect: "https://example.test/v1/discord/linked"})
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+
+	attacker, other := identity.Ephemeral(), identity.Ephemeral()
+	c := dialFollow(t, srv.URL, attacker)
+	c.next()
+	linkState := func() string {
+		c.send(linkReq())
+		u, _ := url.Parse(c.next().LinkURL)
+		return u.Query().Get("state")
+	}
+
+	// The wrong verifier: nothing is linked, Discord isn't asked, and the
+	// state is spent.
+	st := linkState()
+	c.send(proto.DiscordMsg{T: proto.TDiscordLinkCode, State: st, Code: "c0de", Verifier: "guessed"})
+	if m := c.next(); m.Linked || m.Error != proto.ErrBadRequest {
+		t.Fatalf("wrong verifier: %+v", m)
+	}
+	c.send(proto.DiscordMsg{T: proto.TDiscordLinkCode, State: st, Code: "c0de", Verifier: testVerifier})
+	if m := c.next(); m.Linked || m.Error != proto.ErrBadRequest {
+		t.Fatalf("spent state: %+v", m)
+	}
+
+	// Another install can't finish someone else's link.
+	st = linkState()
+	o := dialFollow(t, srv.URL, other)
+	o.next()
+	o.send(proto.DiscordMsg{T: proto.TDiscordLinkCode, State: st, Code: "c0de", Verifier: testVerifier})
+	if m := o.next(); m.Linked || m.Error != proto.ErrBadRequest {
+		t.Fatalf("other install: %+v", m)
+	}
+	if _, ok := s.discord.links.get(attacker.Public()); ok || exchanges.Load() != 0 {
+		t.Fatalf("linked without the verifier (exchanges %d)", exchanges.Load())
+	}
+	if _, ok := s.discord.links.get(other.Public()); ok {
+		t.Fatal("other install linked")
+	}
+
+	// The right one links.
+	c.send(proto.DiscordMsg{T: proto.TDiscordLinkCode, State: st, Code: "c0de", Verifier: testVerifier})
+	if m := c.next(); !m.Linked || m.User != "Alice" {
+		t.Fatalf("right verifier: %+v", m)
+	}
+}
+
+// TestDiscordLinkOldClient: a link request without a challenge (an app
+// from before loopback linking) gets no Discord page.
+func TestDiscordLinkOldClient(t *testing.T) {
+	s := New(Config{DiscordClientID: "42", DiscordSecret: "shh", DiscordBotToken: "bot", Log: quietLog()})
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+	c := dialFollow(t, srv.URL, identity.Ephemeral())
+	c.next()
+	for _, m := range []proto.DiscordMsg{
+		{T: proto.TDiscordLink},
+		{T: proto.TDiscordLink, CodeChallenge: proto.DiscordChallenge("v"), Port: 0},
+		{T: proto.TDiscordLink, CodeChallenge: "short", Port: 4242},
+	} {
+		c.send(m)
+		if st := c.next(); st.LinkURL != "" || st.Error != proto.ErrUpdateRequired {
+			t.Fatalf("%+v: %+v", m, st)
+		}
 	}
 }
 
@@ -251,11 +360,11 @@ func TestDiscordLinkPendingCapAndReplace(t *testing.T) {
 	c1.next() // initial state
 
 	// Two link requests from the same key keep only the newest state.
-	c1.send(proto.DiscordMsg{T: proto.TDiscordLink})
+	c1.send(linkReq())
 	u1, _ := url.Parse(c1.next().LinkURL)
 	st1 := u1.Query().Get("state")
 
-	c1.send(proto.DiscordMsg{T: proto.TDiscordLink})
+	c1.send(linkReq())
 	u2, _ := url.Parse(c1.next().LinkURL)
 	st2 := u2.Query().Get("state")
 	if st1 == "" || st2 == "" || st1 == st2 {
@@ -274,14 +383,14 @@ func TestDiscordLinkPendingCapAndReplace(t *testing.T) {
 	// Fill the map (maxPending = 2): k2 fits, k3 is refused until an entry expires.
 	c2 := dialFollow(t, srv.URL, k2)
 	c2.next()
-	c2.send(proto.DiscordMsg{T: proto.TDiscordLink})
+	c2.send(linkReq())
 	if m := c2.next(); m.LinkURL == "" {
 		t.Fatalf("k2 refused below cap: %+v", m)
 	}
 
 	c3 := dialFollow(t, srv.URL, k3)
 	c3.next()
-	c3.send(proto.DiscordMsg{T: proto.TDiscordLink})
+	c3.send(linkReq())
 	if m := c3.next(); m.LinkURL != "" || m.Error != proto.ErrRateLimited {
 		t.Fatalf("k3 over pending cap: %+v", m)
 	}
@@ -293,7 +402,7 @@ func TestDiscordLinkPendingCapAndReplace(t *testing.T) {
 	s.discord.pending[st2] = p
 	s.discord.mu.Unlock()
 
-	c3.send(proto.DiscordMsg{T: proto.TDiscordLink})
+	c3.send(linkReq())
 	if m := c3.next(); m.LinkURL == "" {
 		t.Fatalf("k3 after expiry: %+v", m)
 	}
@@ -338,7 +447,7 @@ func TestDiscordFollowPerConnRateLimitAndUnlinkNoRewrite(t *testing.T) {
 	// Per-connection limit: 5 link and 5 unlink messages/min; extras are ignored.
 	var fifthState string
 	for i := range 5 {
-		c.send(proto.DiscordMsg{T: proto.TDiscordLink})
+		c.send(linkReq())
 		m := c.next()
 		if m.LinkURL == "" {
 			t.Fatalf("link %d empty", i)
@@ -347,8 +456,8 @@ func TestDiscordFollowPerConnRateLimitAndUnlinkNoRewrite(t *testing.T) {
 		fifthState = u.Query().Get("state")
 	}
 	// 6th and 7th link messages are ignored (fifthState stays active, nothing sent).
-	c.send(proto.DiscordMsg{T: proto.TDiscordLink})
-	c.send(proto.DiscordMsg{T: proto.TDiscordLink})
+	c.send(linkReq())
+	c.send(linkReq())
 	// We already sent 2 unlinks above; 3 more reach 5, then 6th is ignored.
 	for range 3 {
 		c.send(proto.DiscordMsg{T: proto.TDiscordUnlink})

@@ -73,7 +73,16 @@ type Event struct {
 	Owner *string
 	// Kicked: the owner removed us; the server closes us next.
 	Kicked *proto.Kicked
-	Err    error // session over: left, kicked, or resume failed
+	// Encrypted is the room's end-to-end encryption: true when the owner
+	// turned it on (proto.TEncrypted), and the welcome's after Resumed.
+	Encrypted *bool
+	// EncryptRefused: members whose builds can't encrypt kept the room
+	// from being encrypted (proto.ErrE2EEUnsupported); their peer IDs.
+	EncryptRefused []string
+	// SpeedTest is a token for an upload speed test we asked for
+	// (RequestSpeedTest).
+	SpeedTest string
+	Err       error // session over: left, kicked, or resume failed
 }
 
 // Client is a connected, seated signaling session.
@@ -401,6 +410,8 @@ func (c *Client) run() {
 		}
 		owner := w.Owner
 		c.Events <- Event{Owner: &owner}
+		e2ee := w.E2EE
+		c.Events <- Event{Encrypted: &e2ee}
 	}
 }
 
@@ -630,11 +641,25 @@ func (c *Client) handle(b []byte) {
 			}
 			c.Events <- Event{Kicked: &m}
 		}
+	case proto.TSpeedTest:
+		var m proto.SpeedTest
+		if json.Unmarshal(b, &m) == nil && m.Token != "" {
+			c.Events <- Event{SpeedTest: m.Token}
+		}
+	case proto.TEncrypted:
+		on := true
+		c.Events <- Event{Encrypted: &on}
 	case proto.TError:
 		// no_peer etc. are informational.
 		var e proto.Error
-		if json.Unmarshal(b, &e) == nil && e.Code == proto.ErrRelayUnsupported {
+		if json.Unmarshal(b, &e) != nil {
+			return
+		}
+		switch e.Code {
+		case proto.ErrRelayUnsupported:
 			c.Events <- Event{RelayRefused: true}
+		case proto.ErrE2EEUnsupported:
+			c.Events <- Event{EncryptRefused: append([]string{}, e.Peers...)}
 		}
 	}
 }
@@ -666,6 +691,11 @@ func (c *Client) Volunteer(on bool) error {
 	return c.send(proto.RelayVolunteer{T: proto.TRelayVolunteer, On: on})
 }
 
+// AvoidRelay asks not to be homed on relay.
+func (c *Client) AvoidRelay(relay string) error {
+	return c.send(proto.RelayAvoid{T: proto.TRelayAvoid, Relay: relay})
+}
+
 // Caps reports what we could do as a relay.
 func (c *Client) Caps(m proto.Caps) error {
 	m.T = proto.TCaps
@@ -690,6 +720,11 @@ func (c *Client) Transfer(peerID string) error {
 // Kick (owner) removes peerID from the room; ban also bars it from coming back.
 func (c *Client) Kick(peerID string, ban bool) error {
 	return c.send(proto.Kick{T: proto.TKick, PeerID: peerID, Ban: ban})
+}
+
+// Encrypt (owner) turns on end-to-end encryption for the room.
+func (c *Client) Encrypt() error {
+	return c.send(proto.Encrypt{T: proto.TEncrypt})
 }
 
 // leaveCloseWait bounds how long Leave waits for the server to close the

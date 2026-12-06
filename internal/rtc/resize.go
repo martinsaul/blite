@@ -917,8 +917,13 @@ func (m *Mesh) forgetView(id string) {
 	m.rend.viewMu.Unlock()
 }
 
-// askResize sends a resize for origin to its provider (viewMu held).
-func (m *Mesh) askResizeLocked(origin string, vs *viewState, h int, capped bool, now time.Time) {
+// askResize sends a resize for origin to its provider, unless that's a
+// relay we don't take re-encoded copies from (viewMu held). It reports
+// whether it asked.
+func (m *Mesh) askResizeLocked(origin string, vs *viewState, h int, capped bool, now time.Time) bool {
+	if origin != vs.from && m.noRenditionFrom(vs.from) {
+		return false
+	}
 	vs.askedAt = now
 	q := resizeMsg{MaxHeight: h, Cap: capped}
 	if origin != vs.from {
@@ -927,6 +932,7 @@ func (m *Mesh) askResizeLocked(origin string, vs *viewState, h int, capped bool,
 	}
 	m.opt.Log.Info("asking for a rendition", "origin", origin, "provider", vs.from, "maxHeight", h, "cap", capped)
 	go m.sig.Signal(vs.from, signalMsg{Resize: &q})
+	return true
 }
 
 // DecodeLag (viewer) is told that our decoder can't keep up with origin's
@@ -944,8 +950,7 @@ func (m *Mesh) DecodeLag(origin string) bool {
 	if h == 0 {
 		return false
 	}
-	m.askResizeLocked(origin, vs, h, true, now)
-	return true
+	return m.askResizeLocked(origin, vs, h, true, now)
 }
 
 // ForgetAsk lets the next request for origin go out now (tests).

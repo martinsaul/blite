@@ -701,7 +701,10 @@ func (s *shareSheet) update(st app.UIState) {
 	} else {
 		s.pwEntry.Hide()
 	}
-	s.e2eeSw.SetChecked(sh.E2EE)
+	// A live encrypted session stays encrypted: nothing here turns it off.
+	locked := st.Session != nil && st.Session.Encrypted
+	s.e2eeSw.SetChecked(sh.E2EE || locked)
+	s.e2eeSw.SetDisabled(locked)
 
 	s.inCall = st.Session != nil
 	if s.inCall && sh.PortMapNextSession {

@@ -146,15 +146,15 @@ func TestPeerJoinedKeyChangeRekeys(t *testing.T) {
 		alice.mu.Lock()
 		r := alice.peers[bobID]
 		alice.mu.Unlock()
-		alice.crypt.mu.Lock()
-		_, hasKX := alice.crypt.peerKX[bobID]
-		alice.crypt.mu.Unlock()
-		return r != nil && r.connected.Load() && hasKX && bob.crypt.ring.Has(alice.crypt.sender().KID)
+		alice.crypt.Load().mu.Lock()
+		_, hasKX := alice.crypt.Load().peerKX[bobID]
+		alice.crypt.Load().mu.Unlock()
+		return r != nil && r.connected.Load() && hasKX && bob.crypt.Load().ring.Has(alice.crypt.Load().sender().KID)
 	})
 	alice.mu.Lock()
 	oldRemote := alice.peers[bobID]
 	alice.mu.Unlock()
-	oldKID := alice.crypt.sender().KID
+	oldKID := alice.crypt.Load().sender().KID
 	mu.Lock()
 	joinedBefore := joined
 	mu.Unlock()
@@ -183,15 +183,15 @@ func TestPeerJoinedKeyChangeRekeys(t *testing.T) {
 	alice.mu.Lock()
 	same := alice.peers[bobID] == oldRemote
 	alice.mu.Unlock()
-	alice.crypt.mu.Lock()
-	_, hasKX := alice.crypt.peerKX[bobID]
-	alice.crypt.mu.Unlock()
+	alice.crypt.Load().mu.Lock()
+	_, hasKX := alice.crypt.Load().peerKX[bobID]
+	alice.crypt.Load().mu.Unlock()
 	mu.Lock()
 	kc := len(keyChanged)
 	mu.Unlock()
-	if !same || oldRemote.closing.Load() || !hasKX || kc != 0 || alice.crypt.sender().KID != oldKID {
+	if !same || oldRemote.closing.Load() || !hasKX || kc != 0 || alice.crypt.Load().sender().KID != oldKID {
 		t.Fatalf("same key changed things: sameRemote=%v closing=%v hasKX=%v keyChanged=%d rekeyed=%v",
-			same, oldRemote.closing.Load(), hasKX, kc, alice.crypt.sender().KID != oldKID)
+			same, oldRemote.closing.Load(), hasKX, kc, alice.crypt.Load().sender().KID != oldKID)
 	}
 	if _, ok := alice.decAudio(bobID, bob.encAudio([]byte{1, 2, 3})); !ok {
 		t.Fatal("bob's sender key lost on a same-key peer-joined")
@@ -204,7 +204,7 @@ func TestPeerJoinedKeyChangeRekeys(t *testing.T) {
 		mu.Lock()
 		n := len(keyChanged)
 		mu.Unlock()
-		return n == 1 && alice.crypt.sender().KID != oldKID
+		return n == 1 && alice.crypt.Load().sender().KID != oldKID
 	})
 	mu.Lock()
 	if keyChanged[0] != bobID+"/bob" || joined != joinedBefore {
@@ -217,9 +217,9 @@ func TestPeerJoinedKeyChangeRekeys(t *testing.T) {
 	if !oldRemote.closing.Load() {
 		t.Fatal("bob's connection was not dropped")
 	}
-	alice.crypt.mu.Lock()
-	_, hasKX = alice.crypt.peerKX[bobID]
-	alice.crypt.mu.Unlock()
+	alice.crypt.Load().mu.Lock()
+	_, hasKX = alice.crypt.Load().peerKX[bobID]
+	alice.crypt.Load().mu.Unlock()
 	if hasKX {
 		t.Fatal("bob's exchange key kept")
 	}
@@ -294,10 +294,10 @@ func TestSignalFromNonMemberIgnored(t *testing.T) {
 func TestKIDSquatDoesNotBlockOwner(t *testing.T) {
 	m := newTestMeshForUpload(t)
 	m.origins = map[string]*origin{}
-	m.crypt = newCrypt("carol")
+	m.crypt.Store(newCrypt("carol"))
 	alice, bob := newCrypt("alice"), newCrypt("bob")
-	m.crypt.peerKX["alice"], m.crypt.peerKX["bob"] = alice.ex.Public(), bob.ex.Public()
-	carolPub := m.crypt.ex.Public()
+	m.crypt.Load().peerKX["alice"], m.crypt.Load().peerKX["bob"] = alice.ex.Public(), bob.ex.Public()
+	carolPub := m.crypt.Load().ex.Public()
 
 	squat := &e2ee.SenderKey{KID: alice.cur.KID, Key: e2ee.NewSenderKey().Key}
 	sealed, err := bob.ex.SealKey(carolPub, squat)
@@ -389,9 +389,9 @@ func TestOwnPeerIDIgnored(t *testing.T) {
 		member, _ := alice.members[me]
 		_, peer := alice.peers[me]
 		alice.mu.Unlock()
-		alice.crypt.mu.Lock()
-		kx := alice.crypt.kxSent[me]
-		alice.crypt.mu.Unlock()
+		alice.crypt.Load().mu.Lock()
+		kx := alice.crypt.Load().kxSent[me]
+		alice.crypt.Load().mu.Unlock()
 		if member || peer || kx || alice.IDKey(me) != "" || joined.Load() != 0 || keyChanged.Load() != 0 || peerEvents.Load() != 0 {
 			t.Fatalf("%s: we became our own peer: member=%v peer=%v kx=%v idKey=%q joined=%d keyChanged=%d onPeer=%d",
 				when, member, peer, kx, alice.IDKey(me), joined.Load(), keyChanged.Load(), peerEvents.Load())

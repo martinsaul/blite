@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -22,6 +23,7 @@ import (
 	"blite/internal/canary"
 	"blite/internal/server"
 	"blite/internal/turn"
+	"blite/internal/update"
 )
 
 func main() {
@@ -270,6 +272,7 @@ func configFromEnv(getenv func(string) string) (cfg server.Config, exitCode int,
 		DiscordLinkRedirect: getenv("BLITE_DISCORD_LINK_REDIRECT"),
 		UpdateURL:           getenv("BLITE_UPDATE_URL"),
 		UpdateChannel:       envFrom(getenv, "BLITE_DOWNLOAD_CHANNEL", "beta"),
+		UpdateKeys:          updateKeys(getenv("BLITE_UPDATE_KEYS")),
 		AndroidManifest:     androidManifest(envFrom(getenv, "BLITE_ANDROID_MANIFEST", "https://bellion.app/download/android.json")),
 		StateFile:           stateFile,
 		DeferState:          server.ShouldDefer(stateFile, getenv("BLITE_COLOR")),
@@ -310,6 +313,16 @@ func hostList(v string) []string {
 		}
 	}
 	return out
+}
+
+// updateKeys are the release signing keys the download page checks
+// manifests with: BLITE_UPDATE_KEYS (std base64 Ed25519, comma-separated,
+// as for the app's build), else the keys stamped into this build.
+func updateKeys(v string) []ed25519.PublicKey {
+	if v != "" {
+		return update.ParseKeys(v)
+	}
+	return update.TrustedKeys()
 }
 
 func androidManifest(v string) string {

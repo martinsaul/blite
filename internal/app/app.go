@@ -69,12 +69,19 @@ type App struct {
 	picked        string         // the lobby's server for new sessions; "" = the default
 	recent        []recentEntry  // last 5 rooms created or joined; kept on disk
 	recentGen     uint64         // bumps on each ProbeRecentRooms pass
-	// discordAuth wakes RunDiscord to ask Discord for permission.
+	// discordAuth wakes the follow socket to link Discord (Connect Discord).
 	discordAuth chan struct{}
 	// pins are the pinned hosts (PinnedHost).
 	pins atomic.Pointer[map[string]bool]
 	// discordUnlink wakes the follow socket to unlink the Discord account.
 	discordUnlink chan struct{}
+	// discordCode carries the code the browser brought back to the follow
+	// socket; discordPend is the link it may finish (a.mu).
+	discordCode chan linkCode
+	discordPend pendingLink
+	// uiPort is the local UI's port, where linking sends the browser back
+	// (a.mu).
+	uiPort int
 	// DefaultSource is what a new session shares first.
 	DefaultSource media.SourceKind
 	// Exe is the installed Blite binary; empty for dev builds, which don't
@@ -154,6 +161,7 @@ func New(cfg session.Config, def media.SourceKind) *App {
 		playSounds = *cfg.PlaySounds
 	}
 	audio.SetIncludeVoice(LoadVoiceInSystem())
+	cfg.OriginalOnly = cfg.OriginalOnly || loadSettings().OriginalOnly
 	portMap := LoadPortMap()
 	if cfg.Port != nil {
 		cfg.Port.SetMapping(portMap)
@@ -182,6 +190,7 @@ func New(cfg session.Config, def media.SourceKind) *App {
 		recent:        loadRecent(cfg.Server),
 		discordAuth:   make(chan struct{}, 1),
 		discordUnlink: make(chan struct{}, 1),
+		discordCode:   make(chan linkCode, 1),
 	}
 	if a.cfg.OnSelfView == nil {
 		a.cfg.OnSelfView = a.keepSelfView
@@ -239,6 +248,8 @@ type UIState struct {
 	PlaySounds bool `json:"playSounds"`
 	// VoiceInSystem: whole-system share audio includes voice chat apps.
 	VoiceInSystem bool `json:"voiceInSystem,omitempty"`
+	// OriginalOnly: never take re-encoded copies of a stream from relays.
+	OriginalOnly bool `json:"originalOnly,omitempty"`
 	// Build is our build number (0 for dev builds).
 	Build int `json:"build,omitempty"`
 	// HideChangelog: the user doesn't want to see what changed after an
@@ -321,6 +332,7 @@ func (a *App) State() any {
 	a.mu.Unlock()
 	disk := loadSettings()
 	st := UIState{Share: share, Error: e, Reconnecting: rejoining && s == nil, Version: a.cfg.Client.Label(), Name: a.cfgName(), NameChosen: a.isNameChosen(), AutoWatch: autoWatch, PlaySounds: playSounds, VoiceInSystem: audio.IncludeVoice(), HideChangelog: hideChangelog, AnonymizeLogs: anonymizeLogs(disk), CrashReports: normalizeCrashReports(disk.CrashReports), CrashReport: crashPending, Discord: dc, Servers: servers, Recent: recent}
+	st.OriginalOnly = disk.OriginalOnly
 	if a.cfg.Client != nil {
 		st.Build = a.cfg.Client.Build
 	}
@@ -633,6 +645,9 @@ func (a *App) adoptAs(s *session.Session, src media.SourceKind) {
 	go func() {
 		<-s.Done()
 		rj := s.Rejoin()
+		if rj.Encrypted {
+			a.markRecentEncrypted(rj.Server, rj.Room)
+		}
 		a.mu.Lock()
 		var (
 			rejoinCtx  context.Context
@@ -972,7 +987,7 @@ func (a *App) joinRaw(ctx context.Context, server, code, pw string, e2ee bool, s
 	a.syncPortMapForNextSession()
 	cfg := a.config()
 	cfg.Server = server
-	cfg.E2EE = e2ee
+	cfg.E2EE = e2ee || a.seenEncrypted(server, code)
 	a.mu.Lock()
 	wasRejoining := a.rejoining
 	a.stopRejoinLocked()
@@ -1343,6 +1358,21 @@ func (a *App) Transfer(id string) error {
 	return s.Transfer(id)
 }
 
+// Encrypt implements ui.Backend.
+func (a *App) Encrypt() error {
+	a.log.Info("turning on encryption")
+	s, err := a.current()
+	if err != nil {
+		return err
+	}
+	if err := s.Encrypt(); err != nil {
+		return err
+	}
+	rj := s.Rejoin()
+	a.markRecentEncrypted(rj.Server, rj.Room)
+	return nil
+}
+
 // Kick implements ui.Backend.
 func (a *App) Kick(id string, ban bool) error {
 	a.log.Info("kick", "peer", id, "ban", ban)
@@ -1448,6 +1478,7 @@ func (a *App) Shutdown() { a.Leave() }
 var serverMessages = map[string]string{
 	proto.ErrBadPassword:    "wrong password for that room",
 	proto.ErrChannelBusy:    "someone already started a session in this Discord channel: watch it instead",
+	proto.ErrNotInChannel:   "Join that voice channel in Discord first.",
 	proto.ErrNoRoom:         "that session doesn't exist (it ends when everyone leaves)",
 	proto.ErrRoomFull:       "that session is full (the server limits room size)",
 	proto.ErrRateLimited:    "too many attempts; wait a few minutes",

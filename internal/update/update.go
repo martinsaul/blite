@@ -34,6 +34,20 @@ var (
 	trustedKeys = ""
 )
 
+// TrustedKeys returns the release signing keys this build accepts.
+func TrustedKeys() []ed25519.PublicKey { return ParseKeys(trustedKeys) }
+
+// ParseKeys reads comma-separated Ed25519 public keys, skipping bad ones.
+func ParseKeys(s string) []ed25519.PublicKey {
+	var keys []ed25519.PublicKey
+	for _, k := range strings.Split(s, ",") {
+		if pk, err := molt.ParsePublicKey(strings.TrimSpace(k)); err == nil {
+			keys = append(keys, pk)
+		}
+	}
+	return keys
+}
+
 // Info is what the UI shows about updates.
 type Info struct {
 	Channel   string `json:"channel"`
@@ -88,12 +102,7 @@ type Updater struct {
 // take part (local dev builds have build 0). channel is "stable" or "beta";
 // pin keeps it across self-updates (only for a channel chosen by hand).
 func New(version string, build int64, channel string, pin bool, log *slog.Logger) *Updater {
-	var keys []ed25519.PublicKey
-	for _, k := range strings.Split(trustedKeys, ",") {
-		if pk, err := molt.ParsePublicKey(strings.TrimSpace(k)); err == nil {
-			keys = append(keys, pk)
-		}
-	}
+	keys := TrustedKeys()
 	if build <= 0 || serverURL == "" || len(keys) == 0 {
 		return nil
 	}

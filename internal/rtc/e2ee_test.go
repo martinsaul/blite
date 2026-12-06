@@ -155,11 +155,11 @@ func TestResumedMemberGoneRekeys(t *testing.T) {
 	daveID := dsig.Welcome.PeerID
 
 	waitMesh(t, "alice and dave exchange E2EE keys", 10*time.Second, func() bool {
-		alice.crypt.mu.Lock()
-		_, aHasKX := alice.crypt.peerKX[daveID]
-		aHasOwner := len(alice.crypt.kids[daveID]) > 0
-		alice.crypt.mu.Unlock()
-		return aHasKX && aHasOwner && dave.crypt.ring.Has(alice.crypt.sender().KID)
+		alice.crypt.Load().mu.Lock()
+		_, aHasKX := alice.crypt.Load().peerKX[daveID]
+		aHasOwner := len(alice.crypt.Load().kids[daveID]) > 0
+		alice.crypt.Load().mu.Unlock()
+		return aHasKX && aHasOwner && dave.crypt.Load().ring.Has(alice.crypt.Load().sender().KID)
 	})
 	alice.mu.Lock()
 	_, daveDirect := alice.peers[daveID]
@@ -173,7 +173,7 @@ func TestResumedMemberGoneRekeys(t *testing.T) {
 	if _, ok := alice.decAudio(daveID, daveSample); !ok {
 		t.Fatal("alice should decrypt dave's audio before dave leaves")
 	}
-	oldAliceKID := alice.crypt.sender().KID
+	oldAliceKID := alice.crypt.Load().sender().KID
 
 	// Hold Alice's resume while Dave leaves, so Alice only learns Dave left via ev.Resumed.
 	gate := make(chan struct{})
@@ -190,17 +190,17 @@ func TestResumedMemberGoneRekeys(t *testing.T) {
 
 	// Wait for Alice to process ev.Resumed, drop Dave's keys, and rotate her sender key.
 	waitMesh(t, "alice rotates sender key and drops dave on resume", 10*time.Second, func() bool {
-		return alice.crypt.sender().KID != oldAliceKID
+		return alice.crypt.Load().sender().KID != oldAliceKID
 	})
 	waitMesh(t, "dave's retired sender key expires", 2*time.Second, func() bool {
 		_, ok := alice.decAudio(daveID, dave.encAudio([]byte{1, 2, 3, 4}))
 		return !ok
 	})
 
-	alice.crypt.mu.Lock()
-	_, stillHasKX := alice.crypt.peerKX[daveID]
-	stillHasOwner := len(alice.crypt.kids[daveID]) > 0
-	alice.crypt.mu.Unlock()
+	alice.crypt.Load().mu.Lock()
+	_, stillHasKX := alice.crypt.Load().peerKX[daveID]
+	stillHasOwner := len(alice.crypt.Load().kids[daveID]) > 0
+	alice.crypt.Load().mu.Unlock()
 	if stillHasKX || stillHasOwner {
 		t.Fatalf("dave's E2EE state kept after resume: peerKX=%v owner=%v", stillHasKX, stillHasOwner)
 	}
@@ -334,10 +334,10 @@ func TestResumedChangedIDKeyDropsPeerAndRekeys(t *testing.T) {
 		alice.mu.Lock()
 		r := alice.peers[bobID]
 		alice.mu.Unlock()
-		alice.crypt.mu.Lock()
-		_, hasKX := alice.crypt.peerKX[bobID]
-		alice.crypt.mu.Unlock()
-		return r != nil && r.connected.Load() && hasKX && bob.crypt.ring.Has(alice.crypt.sender().KID)
+		alice.crypt.Load().mu.Lock()
+		_, hasKX := alice.crypt.Load().peerKX[bobID]
+		alice.crypt.Load().mu.Unlock()
+		return r != nil && r.connected.Load() && hasKX && bob.crypt.Load().ring.Has(alice.crypt.Load().sender().KID)
 	})
 	alice.mu.Lock()
 	oldRemote := alice.peers[bobID]
@@ -348,7 +348,7 @@ func TestResumedChangedIDKeyDropsPeerAndRekeys(t *testing.T) {
 	if _, ok := alice.decAudio(bobID, bobSample); !ok {
 		t.Fatal("alice should decrypt bob before resume")
 	}
-	oldAliceKID := alice.crypt.sender().KID
+	oldAliceKID := alice.crypt.Load().sender().KID
 
 	// Swap Bob's identity key on Alice's next resume Welcome.
 	newBobKey := identity.Ephemeral().Public()
@@ -359,7 +359,7 @@ func TestResumedChangedIDKeyDropsPeerAndRekeys(t *testing.T) {
 		kcMu.Lock()
 		got := keyChangedPeer
 		kcMu.Unlock()
-		return got == bobID && alice.crypt.sender().KID != oldAliceKID
+		return got == bobID && alice.crypt.Load().sender().KID != oldAliceKID
 	})
 
 	kcMu.Lock()
@@ -377,9 +377,9 @@ func TestResumedChangedIDKeyDropsPeerAndRekeys(t *testing.T) {
 	if curRemote != nil || !oldRemote.closing.Load() {
 		t.Fatalf("bob's connection was not dropped: peers[bob]=%v closing=%v", curRemote, oldRemote.closing.Load())
 	}
-	alice.crypt.mu.Lock()
-	_, hasKX := alice.crypt.peerKX[bobID]
-	alice.crypt.mu.Unlock()
+	alice.crypt.Load().mu.Lock()
+	_, hasKX := alice.crypt.Load().peerKX[bobID]
+	alice.crypt.Load().mu.Unlock()
 	if hasKX {
 		t.Fatal("bob's old verified exchange key remained in peerKX")
 	}
@@ -441,7 +441,7 @@ func TestE2EEMisattributionAndReplay(t *testing.T) {
 	carolID := csig.Welcome.PeerID
 
 	waitMesh(t, "alice holds bob and carol sender keys", 10*time.Second, func() bool {
-		return alice.crypt.ring.Has(bob.crypt.sender().KID) && alice.crypt.ring.Has(carol.crypt.sender().KID)
+		return alice.crypt.Load().ring.Has(bob.crypt.Load().sender().KID) && alice.crypt.Load().ring.Has(carol.crypt.Load().sender().KID)
 	})
 
 	// Audio misattribution & replay.

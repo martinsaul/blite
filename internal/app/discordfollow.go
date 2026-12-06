@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"blite/internal/i18n"
 	"blite/internal/proto"
 )
 
@@ -23,7 +26,85 @@ var (
 	errNoFollow = errors.New("the server doesn't follow Discord voice channels")
 	// errUnlinked: this install isn't linked; wait for Connect Discord.
 	errUnlinked = errors.New("discord not linked")
+	// errLinkFailed: the server didn't take the code the browser brought
+	// back.
+	errLinkFailed = errors.New("Discord wasn't connected: click Connect Discord to try again")
 )
+
+// pendingLink is a link the browser may finish: the OAuth state the server
+// gave us and the verifier only we know.
+type pendingLink struct {
+	state, verifier string
+}
+
+// linkCode is a code the browser brought back for a pending link; result
+// gets the linked name, or an error.
+type linkCode struct {
+	pendingLink
+	code   string
+	result chan linkResult
+}
+
+type linkResult struct {
+	user string
+	err  error
+}
+
+// SetUIPort tells the app its local UI port: linking Discord sends the
+// browser back there.
+func (a *App) SetUIPort(port int) {
+	a.mu.Lock()
+	a.uiPort = port
+	a.mu.Unlock()
+}
+
+// newVerifier is a fresh secret for one link.
+func newVerifier() string {
+	b := make([]byte, 32)
+	rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// DiscordDone implements ui.Backend: the browser came back from Discord's
+// page with state and code. Only the link this app started is finished;
+// it waits for the server and returns the text for the browser tab.
+func (a *App) DiscordDone(ctx context.Context, state, code string) (string, bool) {
+	a.mu.Lock()
+	p := a.discordPend
+	ok := p.state != "" && code != "" && subtle.ConstantTimeCompare([]byte(state), []byte(p.state)) == 1
+	if ok {
+		a.discordPend = pendingLink{}
+	}
+	a.mu.Unlock()
+	if !ok {
+		return i18n.L("This Discord link wasn't started in this Bellion Share, so nothing was connected. You can close this tab."), false
+	}
+	lc := linkCode{pendingLink: p, code: code, result: make(chan linkResult, 1)}
+	select {
+	case a.discordCode <- lc:
+	default:
+		return i18n.Msg(errLinkFailed.Error()), false
+	}
+	select {
+	case r := <-lc.result:
+		if r.err != nil {
+			return i18n.Msg(r.err.Error()), false
+		}
+		return i18n.L("Linked to Discord as {{.User}}. You can close this tab.", i18n.D{"User": r.user}), true
+	case <-ctx.Done():
+	case <-time.After(30 * time.Second):
+	}
+	return i18n.L("Finishing in Bellion Share. You can close this tab."), true
+}
+
+// linkError is what the user sees when the server refuses a link.
+func linkError(code string) error {
+	switch code {
+	case proto.ErrUpdateRequired, proto.ErrRateLimited:
+		return errors.New(serverMessages[code])
+	}
+	return errLinkFailed
+}
 
 // followURL is the server's Discord follow socket for its signaling URL.
 func followURL(server string) string {
@@ -73,7 +154,7 @@ func linkURLHost(raw string) string {
 }
 
 func (a *App) discordLoginState() Discord {
-	return Discord{Status: "login", Via: "bot", BotURL: httpBase(a.discordServer()) + "/bot"}
+	return Discord{Status: "login", BotURL: httpBase(a.discordServer()) + "/bot"}
 }
 
 func (a *App) setDiscordLogin(errText string) {
@@ -296,9 +377,26 @@ func (a *App) follow(ctx context.Context, loginClick bool) (bool, error) {
 		cur      proto.DiscordMsg
 		started  bool
 		wantLink bool
+		verifier string          // of the link we asked for
+		done     chan linkResult // waits for the server to take a code
 	)
+	finish := func(r linkResult) {
+		if done != nil {
+			done <- r
+			done = nil
+		}
+	}
 	requestLink := func() error {
+		a.mu.Lock()
+		port := a.uiPort
+		a.discordPend = pendingLink{}
+		a.mu.Unlock()
+		if port == 0 { // no local UI for the browser to come back to
+			a.setDiscordLogin(errLinkFailed.Error())
+			return nil
+		}
 		wantLink = true
+		verifier = newVerifier()
 		base := a.discordLoginState()
 		a.setDiscord(func(d *Discord) {
 			if d.Status == "" {
@@ -306,7 +404,7 @@ func (a *App) follow(ctx context.Context, loginClick bool) (bool, error) {
 			}
 			d.Status, d.Error = "linking", ""
 		})
-		return write(proto.DiscordMsg{T: proto.TDiscordLink})
+		return write(proto.DiscordMsg{T: proto.TDiscordLink, CodeChallenge: proto.DiscordChallenge(verifier), Port: port})
 	}
 	apply := func() {
 		nd := a.discordLoginState()
@@ -314,7 +412,12 @@ func (a *App) follow(ctx context.Context, loginClick bool) (bool, error) {
 			nd.Status, nd.User = "ready", cur.User
 			if v := cur.Voice; v != nil {
 				nd.ChannelID, nd.Channel, nd.Guild = v.ChannelID, v.Channel, v.Guild
-				cr := a.lookupChannel(ctx, v.ChannelID)
+				var cr proto.ChannelRoom
+				if cur.Room != nil {
+					cr = *cur.Room
+				} else {
+					cr = a.lookupChannel(ctx, v.ChannelID) // no room, or an older server
+				}
 				nd.Room, nd.Open, nd.People, nd.Sharers, nd.Members = cr.Room, cr.Open, cr.People, cr.Sharers, cr.Members
 			}
 		}
@@ -345,6 +448,11 @@ func (a *App) follow(ctx context.Context, loginClick bool) (bool, error) {
 					a.log.Warn("discord link URL rejected", "host", linkURLHost(m.LinkURL))
 					continue
 				}
+				if u, err := url.Parse(m.LinkURL); err == nil && u.Query().Get("state") != "" {
+					a.mu.Lock()
+					a.discordPend = pendingLink{state: u.Query().Get("state"), verifier: verifier}
+					a.mu.Unlock()
+				}
 				if err := OpenBrowser(m.LinkURL); err != nil {
 					a.log.Warn("open browser", "err", err)
 					a.setDiscordLinked(false)
@@ -356,7 +464,16 @@ func (a *App) follow(ctx context.Context, loginClick bool) (bool, error) {
 			}
 			first := !started
 			started = true
+			if m.Error != "" && !m.Linked && a.discordLinking() {
+				a.log.Info("discord link refused", "code", m.Error)
+				err := linkError(m.Error)
+				finish(linkResult{err: err})
+				wantLink = false
+				a.setDiscordLogin(err.Error())
+				continue
+			}
 			if m.Linked {
+				finish(linkResult{user: m.User})
 				wantLink = false
 				if !cur.Linked {
 					a.log.Info("discord linked")
@@ -393,6 +510,16 @@ func (a *App) follow(ctx context.Context, loginClick bool) (bool, error) {
 			if err := requestLink(); err != nil {
 				return started, err
 			}
+		case lc := <-a.discordCode:
+			finish(linkResult{err: errLinkFailed}) // an older try
+			if cur.Linked {
+				lc.result <- linkResult{user: cur.User}
+				continue
+			}
+			done = lc.result
+			if err := write(proto.DiscordMsg{T: proto.TDiscordLinkCode, State: lc.state, Code: lc.code, Verifier: lc.verifier}); err != nil {
+				return started, err
+			}
 		case <-a.discordUnlink:
 			a.log.Info("discord unlink")
 			wantLink = false
@@ -403,7 +530,13 @@ func (a *App) follow(ctx context.Context, loginClick bool) (bool, error) {
 			return started, errUnlinked
 		case <-tick.C:
 			if cur.Voice != nil {
-				apply() // a session may have started or ended in the channel
+				// A session may have started or ended in the channel.
+				if err := write(proto.DiscordMsg{T: proto.TDiscordRefresh}); err != nil {
+					return started, err
+				}
+				if cur.Room == nil {
+					apply()
+				}
 			}
 		}
 	}

@@ -15,6 +15,9 @@
 //	advanced      Share options sheet with Advanced... expanded
 //	call          In-call control window (people list, eyes, relay footer)
 //	panel         In-call control window with a person's side panel open
+//	call-plain    In-call control window, unencrypted, as the owner
+//	call-guest    In-call control window, encrypted, not the owner
+//	call-guest-plain The same, unencrypted
 //	gear          Control window with Gear menu open (and update dot)
 //	help          Control window with ? menu open
 //	updated       Home screen with the changes since the last update
@@ -49,6 +52,8 @@ import (
 
 type demo struct {
 	inCall        bool
+	plain         bool // unencrypted session
+	guest         bool // not the room's owner
 	src           string
 	dc            string // Discord state: "" | login | ready | room
 	fps           int
@@ -108,7 +113,7 @@ func (d *demo) State() any {
 	if cr == "" {
 		cr = app.CrashReportsAsk
 	}
-	st := app.UIState{Version: "0.1.0 (84) linux", Name: "Alice", Tag: "4417", Autostart: &auto,
+	st := app.UIState{Version: "0.1.0 (84) linux", Name: "Alice", NameChosen: true, Tag: "4417", Autostart: &auto,
 		AutoWatch: d.autoWatch, PlaySounds: d.playSounds, AnonymizeLogs: true, CrashReports: cr,
 		Share: app.ShareConfig{
 			Source:        orDemoSrc(d.src, d.inCall),
@@ -134,7 +139,7 @@ func (d *demo) State() any {
 	case "ready":
 		st.Discord = &app.Discord{Status: "ready", ChannelID: "111", Channel: "gaming", Guild: "Game Night"}
 	case "nobot":
-		st.Discord = &app.Discord{Status: "ready", Via: "bot", User: "alice", BotURL: "https://bellion.example.com/bot"}
+		st.Discord = &app.Discord{Status: "ready", User: "alice", BotURL: "https://bellion.example.com/bot"}
 	case "room":
 		st.Discord = &app.Discord{Status: "ready", ChannelID: "111", Channel: "gaming", Guild: "Game Night", Room: "K7PQ-2M4X", Open: true, People: 3, Sharers: []string{"Bob"}, Members: []string{"Bob", "Carol", "Dave"}}
 	}
@@ -177,8 +182,8 @@ func (d *demo) State() any {
 		relays = []session.RelayEntry{{ID: "self", Name: "Alice", Me: true, Children: 2}}
 	}
 	st.Session = &session.State{Room: "K7PQ-2M4X", Link: "https://share.example/j/K7PQ2M4X#pw", Source: d.src,
-		Encoder: "nvh264enc", Resolution: "1080p", Mode: "game", Encrypted: true, Safety: "4821 0937 5512",
-		IsOwner: true, RelayMaxPeers: 8, MeshComfortPeers: 4, Audio: audio.Selection{Mode: "system"},
+		Encoder: "nvh264enc", Resolution: "1080p", Mode: "game", Encrypted: !d.plain, Safety: "4821 0937 5512",
+		IsOwner: !d.guest, RelayMaxPeers: 8, MeshComfortPeers: 4, Audio: audio.Selection{Mode: "system"},
 		ShareOptions:    session.ShareOptions{FPS: fps, MinHeight: 360, SmallerCopy: true, UploadKbps: 10000},
 		UploadLimitKbps: 10000, TxKbps: 4450,
 		SelfEye: selfEye, AutoWatch: d.autoWatch, Relay: relays,
@@ -265,6 +270,7 @@ func (d *demo) Pin(string) error            { return nil }
 func (d *demo) SetAutoWatch(on bool) error  { d.autoWatch = on; d.changed(); return nil }
 func (d *demo) SetPlaySounds(on bool) error { d.playSounds = on; d.changed(); return nil }
 func (d *demo) SetVoiceInSystem(bool) error { return nil }
+func (d *demo) SetOriginalOnly(bool) error  { return nil }
 func (d *demo) SetHideChangelog(bool) error { return nil }
 func (d *demo) SetPortMap(on bool) error    { d.portMap = on; d.changed(); return nil }
 func (d *demo) SetCrashReports(mode string) error {
@@ -302,8 +308,12 @@ func (d *demo) BackupIdentity(string) ([]byte, error)                { return ni
 func (d *demo) RestoreIdentity([]byte, string) (string, error)       { return "", errors.New("demo") }
 func (d *demo) Transfer(string) error                                { return nil }
 func (d *demo) Kick(string, bool) error                              { return nil }
+func (d *demo) Encrypt() error                                       { return nil }
 func (d *demo) ShowUI()                                              {}
-func (d *demo) Subscribe() (<-chan struct{}, func())                 { return d.ch, func() {} }
+func (d *demo) DiscordDone(context.Context, string, string) (string, bool) {
+	return "", false
+}
+func (d *demo) Subscribe() (<-chan struct{}, func()) { return d.ch, func() {} }
 
 func (d *demo) DiscordLogin()  {}
 func (d *demo) DiscordUnlink() {}
@@ -397,6 +407,10 @@ func main() {
 	case "panel":
 		d.inCall = true
 		scene = "panel"
+	case "call-plain", "call-guest", "call-guest-plain":
+		d.inCall = true
+		d.plain = arg != "call-guest"
+		d.guest = arg != "call-plain"
 	case "tooltip", "tooltip-footer":
 		d.inCall = true
 		scene = arg

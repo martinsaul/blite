@@ -66,7 +66,9 @@ func localIPTo(dst netip.Addr) (netip.Addr, error) {
 // natpmp maps through a NAT-PMP gateway.
 type natpmp struct{ gw netip.AddrPort }
 
-func (natpmp) name() string { return "NAT-PMP" }
+const natpmpName = "NAT-PMP"
+
+func (natpmp) name() string { return natpmpName }
 
 func (n natpmp) externalIP(ctx context.Context) (netip.Addr, error) {
 	resp, err := exchange(ctx, n.gw, []byte{0, 0}, func(b []byte) bool { return len(b) >= 12 && b[0] == 0 && b[1] == 128 })

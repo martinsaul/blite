@@ -441,6 +441,13 @@ func TestGridLabelText(t *testing.T) {
 		{Tile{Label: "Bob", Muted: true}, "Bob  " + i18n.L("(muted)")},
 		{Tile{Label: "You", Self: true, Muted: true}, "You"},
 		{Tile{Label: "Bob", Stopped: true, Muted: true}, i18n.L("{{.Name}} stopped sharing", i18n.D{"Name": "Bob"})},
+		// The relay the video comes through, and how it checks out.
+		{Tile{Label: "Bob", Via: "Carol", ViaCheck: "ok"}, "Bob  ·  " + i18n.L("via {{.Relay}}", i18n.D{"Relay": "Carol"})},
+		{Tile{Label: "Bob", Via: "Carol", ViaCheck: "unverified"}, "Bob  ·  " + i18n.L("via {{.Relay}}, unverified", i18n.D{"Relay": "Carol"})},
+		{Tile{Label: "Bob", Via: "Carol", ViaReencoded: true, ViaCheck: "ok"}, "Bob  ·  " + i18n.L("reduced by {{.Relay}}", i18n.D{"Relay": "Carol"})},
+		{Tile{Label: "Bob", Via: "Carol", ViaReencoded: true, ViaCheck: "unverified"}, "Bob  ·  " + i18n.L("reduced by {{.Relay}}, unverified", i18n.D{"Relay": "Carol"})},
+		{Tile{Label: "Bob", Via: "Carol", ViaReencoded: true, ViaCheck: "altering"}, "Bob  ·  " + i18n.L("{{.Relay}} may be altering this video", i18n.D{"Relay": "Carol"})},
+		{Tile{Label: "Bob", Muted: true, Via: "Carol", ViaCheck: "ok"}, "Bob  " + i18n.L("(muted)") + "  ·  " + i18n.L("via {{.Relay}}", i18n.D{"Relay": "Carol"})},
 	} {
 		if got := tileText(c.t); got != c.want {
 			t.Errorf("tileText(%+v) = %q, want %q", c.t, got, c.want)

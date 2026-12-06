@@ -200,7 +200,9 @@ func TestKeysInCode(t *testing.T) {
 	}
 	var src strings.Builder
 	filepath.WalkDir("../..", func(p string, d fs.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go") {
+		// The web UI's page translates through the catalog too.
+		web := filepath.Base(filepath.Dir(p)) == "web" && (strings.HasSuffix(p, ".js") || strings.HasSuffix(p, ".html"))
+		if err == nil && !d.IsDir() && (web || strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go")) {
 			b, _ := os.ReadFile(p)
 			src.Write(b)
 		}

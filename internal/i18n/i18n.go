@@ -423,6 +423,29 @@ func Err(err error) error {
 	return err
 }
 
+// Catalog is the current language's catalog, for the web UI: English text
+// -> translation, or plural forms ("one", "other"...) -> translations.
+// Keys the language lacks have their English entry.
+func Catalog() (tag string, msgs map[string]any) {
+	setup()
+	tag = Current()
+	msgs = map[string]any{}
+	for _, t := range []string{"en", tag} {
+		b, err := files.ReadFile("translations/" + t + ".json")
+		if err != nil {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal(b, &m) != nil {
+			continue
+		}
+		for k, v := range m {
+			msgs[k] = v
+		}
+	}
+	return tag, msgs
+}
+
 // Keys lists the English catalog's keys, sorted (for the tests).
 func Keys() []string {
 	setup()

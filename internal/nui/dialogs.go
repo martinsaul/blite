@@ -52,6 +52,56 @@ func (u *UI) confirm(title, text, act, dismiss string, imp widget.Importance, f 
 	d.Show()
 }
 
+// encryptTap: the owner's open padlock. It asks, then turns encryption on
+// for everyone; a refusal (who keeps it off) shows as a toast.
+func (u *UI) encryptTap() {
+	if s := u.st.Session; s == nil || s.Encrypted || !s.IsOwner {
+		return
+	}
+	d := dialog.NewCustomConfirm(i18n.L("Turn on encryption for everyone?"), i18n.L("Turn on encryption"), i18n.L("Cancel"),
+		label(i18n.L("This can't be turned off.")), func(ok bool) {
+			if !ok {
+				return
+			}
+			u.bg.Add(1)
+			go func() {
+				err := u.a.Encrypt()
+				u.laterDone(func() {
+					if err != nil {
+						u.errorToast(err)
+					}
+				})
+			}()
+		}, u.win)
+	d.SetConfirmImportance(widget.HighImportance)
+	d.Resize(fyne.NewSize(420, 0))
+	d.Show()
+}
+
+// errorToast shows err in the corner of the window for a while.
+func (u *UI) errorToast(err error) {
+	if u.toasts == nil {
+		u.showErr(err)
+		return
+	}
+	var box *hoverBox
+	hide := func() {
+		u.toasts.Remove(box)
+		u.toasts.Refresh()
+	}
+	msg := label(upperFirst(i18n.Err(err).Error()))
+	msg.Importance = widget.DangerImportance
+	body := container.NewVBox(msg, container.NewHBox(widget.NewButton(i18n.L("Close"), hide)))
+	bg := canvas.NewRectangle(colElevated)
+	bg.StrokeColor = colWarning
+	bg.StrokeWidth = 1
+	bg.CornerRadius = 12
+	box = newHoverBox(container.NewStack(bg, container.New(&insetLayout{pad: 14}, body)))
+	u.closeLater(autoClose, box, hide)
+	u.toasts.Add(box)
+	u.toasts.Refresh()
+}
+
 // busyDo disables b while f runs.
 func (u *UI) busyDo(b *widget.Button, f func() error) {
 	b.Disable()
@@ -452,7 +502,17 @@ func hinted(f *widget.FormItem, hint string) *widget.FormItem {
 }
 
 func (u *UI) relayDialog() {
-	u.info(i18n.L("How relays work"), i18n.L("Everyone sends their video to everyone (full mesh). Members with a fast upload can volunteer as relays: the others then send their video only to a relay, which forwards it. Big rooms use several relays."), nil)
+	orig := widget.NewCheck(i18n.L("Only accept original video (no re-encoded copies from relays)"), nil)
+	orig.SetChecked(u.st.OriginalOnly)
+	orig.OnChanged = func(on bool) { u.do(func() error { return u.a.SetOriginalOnly(on) }) }
+	body := container.NewVBox(
+		label(i18n.L("Everyone sends their video to everyone (full mesh). Members with a fast upload can volunteer as relays: the others then send their video only to a relay, which forwards it. Big rooms use several relays.")),
+		label(i18n.L("A relay is a member like any other: it sees the video it passes on, and when a connection is slow it may send a smaller copy it re-encoded itself. Video you get through a relay is checked against fingerprints its sender sends you directly. If it doesn't match, the tile warns you and Bellion Share moves you to another relay if there is one.")),
+		orig,
+	)
+	d := dialog.NewCustom(i18n.L("How relays work"), i18n.L("OK"), body, u.win)
+	d.Resize(fyne.NewSize(520, 0))
+	d.Show()
 }
 
 func (u *UI) feedbackDialog() {

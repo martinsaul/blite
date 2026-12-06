@@ -3,6 +3,8 @@
 package proto
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/url"
@@ -47,12 +49,19 @@ const (
 	// TTransfer (owner only) makes another member the owner.
 	TTransfer = "transfer"
 	// TKick (owner only) removes a member; Ban also bars its identity key
-	// from rejoining while the room lives.
+	// and its network address from rejoining while the room lives.
 	TKick = "kick"
 	// TRename changes our display name in the room.
 	TRename = "rename"
 	// TCaps reports what we could do as a relay (planner input).
 	TCaps = "caps"
+	// TRelayAvoid asks not to be homed on a relay whose video didn't match
+	// its source's fingerprints.
+	TRelayAvoid = "relay-avoid"
+	// TSpeedTest asks for an upload speed test (a volunteer); the server
+	// answers with a SpeedTest carrying a one-time token for
+	// SpeedTestPath.
+	TSpeedTest = "speedtest"
 	// TProbe checks whether a room exists, authenticated by its password.
 	TProbe = "probe"
 	// TSharing reports whether we are sharing video right now (Discord banner).
@@ -61,6 +70,9 @@ const (
 	// server advertises Welcome.Heartbeat, so proxies that answer WebSocket
 	// pings on their own cannot keep dead seats alive.
 	THeartbeat = "hb"
+	// TEncrypt (owner only) turns on end-to-end encryption for the room.
+	// Nothing turns it off again.
+	TEncrypt = "encrypt"
 )
 
 // Server -> client message types.
@@ -83,6 +95,9 @@ const (
 	TKicked = "kicked"
 	// TPeerRenamed announces a member's new display name.
 	TPeerRenamed = "peer-renamed"
+	// TEncrypted announces that the room's media is now encrypted end to
+	// end (after TEncrypt).
+	TEncrypted = "encrypted"
 	// TSignal is also used server -> client, with From set instead of To.
 )
 
@@ -105,8 +120,14 @@ const (
 	ErrNotOwner = "not_owner"
 	// ErrChannelBusy: another room is already tied to that Discord channel.
 	ErrChannelBusy = "channel_busy"
-	// ErrBanned: the owner banned this identity from the room.
+	// ErrNotInChannel: tying a room to a Discord voice channel needs a
+	// linked install whose user the bot sees in that channel.
+	ErrNotInChannel = "not_in_channel"
+	// ErrBanned: the owner banned this identity or address from the room.
 	ErrBanned = "banned"
+	// ErrE2EEUnsupported: members whose builds can't encrypt end to end
+	// (Error.Peers) keep the room from being encrypted.
+	ErrE2EEUnsupported = "e2ee_unsupported"
 )
 
 // Envelope is the minimal shape used to read "t" before decoding the full message.
@@ -170,7 +191,9 @@ type Create struct {
 	E2EE bool `json:"e2ee,omitempty"`
 	// Channel ties the new room to a Discord voice channel (its ID), so
 	// people in that channel find it (GET /v1/channel/{id}). Refused with
-	// ErrChannelBusy while another room holds the channel.
+	// ErrChannelBusy while another room holds the channel, and with
+	// ErrNotInChannel unless the creator proves an identity key that is
+	// linked to a Discord user the server's bot sees in that channel.
 	Channel string `json:"channel,omitempty"`
 }
 
@@ -307,6 +330,8 @@ type PeerLeft struct {
 type Error struct {
 	T    string `json:"t"`
 	Code string `json:"code"`
+	// Peers: the members the error is about (ErrE2EEUnsupported).
+	Peers []string `json:"peers,omitempty"`
 }
 
 // RelayVolunteer asks to join the relay queue (On) or to leave it. Leaving is
@@ -353,6 +378,10 @@ type Plan struct {
 	// Paused: an older member keeps the room on one relay, and the room
 	// is bigger than RelayMaxPeers, so everyone meshes.
 	Paused bool `json:"paused,omitempty"`
+	// Direct maps a member that avoids every relay (RelayAvoid) to the
+	// sharers it also connects to directly and takes their video from.
+	// Only between members whose Caps say Direct.
+	Direct map[string][]string `json:"direct,omitempty"`
 }
 
 // Caps is what a member reports about itself for relay planning. Sent on
@@ -360,8 +389,10 @@ type Plan struct {
 type Caps struct {
 	T string `json:"t"`
 	// UpKbps is its usable upload estimate (0 = unknown), UpSource how it
-	// was found: declared (the user's setting) or passive (highest
-	// sustained send rate seen).
+	// was found: declared (the user's upload limit, sent only when below
+	// what was measured) or passive (highest sustained send rate seen).
+	// Only a measured upload can make a member a bigger relay; the server
+	// caps it at 1 Gbit/s.
 	UpKbps   int    `json:"upKbps,omitempty"`
 	UpSource string `json:"upSource,omitempty"`
 	// CPUFree is the idle CPU share in percent (-1 unknown).
@@ -371,6 +402,32 @@ type Caps struct {
 	Reach string `json:"reach,omitempty"`
 	// Uptime is how long it has been in the room, in seconds.
 	Uptime int `json:"uptime,omitempty"`
+	// Direct: we understand Plan.Direct.
+	Direct bool `json:"direct,omitempty"`
+}
+
+// RelayAvoid asks the planner to home us on another relay than Relay, if
+// there is one.
+type RelayAvoid struct {
+	T     string `json:"t"`
+	Relay string `json:"relay"`
+}
+
+// SpeedTestPath is where a volunteer uploads for its speed test (POST,
+// "Authorization: Bearer " + SpeedTest.Token). The server times the body
+// and answers with a SpeedTestResult.
+const SpeedTestPath = "/v1/speedtest"
+
+// SpeedTest (client to server) asks for an upload speed test; (server to
+// client) grants one: Token is good for one upload, for a short while.
+type SpeedTest struct {
+	T     string `json:"t"`
+	Token string `json:"token,omitempty"`
+}
+
+// SpeedTestResult is the upload the server measured, in kbit/s.
+type SpeedTestResult struct {
+	Kbps int `json:"kbps"`
 }
 
 // Transfer (owner) makes PeerID the owner.
@@ -390,6 +447,17 @@ type Kick struct {
 type Owner struct {
 	T      string `json:"t"`
 	PeerID string `json:"peerId"`
+}
+
+// Encrypt (owner) turns on end-to-end encryption for the room.
+type Encrypt struct {
+	T string `json:"t"`
+}
+
+// Encrypted announces that the room's media is encrypted end to end from
+// now on.
+type Encrypted struct {
+	T string `json:"t"`
 }
 
 // Kicked tells a removed member who removed it and whether it is banned.
@@ -435,12 +503,13 @@ type Sharing struct {
 	On bool   `json:"on"`
 }
 
-// ChannelRoom is what GET /v1/channel/{id} returns for the room tied to a
-// Discord voice channel.
+// ChannelRoom is the room tied to a Discord voice channel. GET
+// /v1/channel/{id} returns only Room and Open (what joining needs); the
+// follow socket adds who is in it for a linked user in that channel.
 type ChannelRoom struct {
 	Room    string   `json:"room"`
 	Open    bool     `json:"open"` // no password needed
-	People  int      `json:"people"`
+	People  int      `json:"people,omitempty"`
 	Sharers []string `json:"sharers,omitempty"`
 	Members []string `json:"members,omitempty"`
 }
@@ -451,7 +520,15 @@ type ChannelRoom struct {
 // DiscordHello; the app answers DiscordAuth (its identity key signs the
 // challenge, purpose DiscordFollowPurpose); then DiscordState comes on
 // every change. The app may send DiscordLink (the answer is a DiscordState
-// with LinkURL, to open in a browser) and DiscordUnlink.
+// with LinkURL, to open in a browser), DiscordLinkCode, DiscordRefresh and
+// DiscordUnlink.
+//
+// Linking is bound to the app, PKCE-style: DiscordLink carries
+// CodeChallenge (base64url SHA-256 of a secret verifier) and Port, the
+// app's local UI port. After the browser consents, the server sends it on
+// to http://127.0.0.1:<Port>/discord-done with the state and code; only
+// the app that asked knows the verifier, and sends DiscordLinkCode
+// (State, Code, Verifier) to finish.
 const DiscordFollowPurpose = "discord-follow"
 
 const (
@@ -460,6 +537,10 @@ const (
 	TDiscordState  = "state"
 	TDiscordLink   = "link"
 	TDiscordUnlink = "unlink"
+	// TDiscordLinkCode finishes a link (State, Code, Verifier).
+	TDiscordLinkCode = "linkCode"
+	// TDiscordRefresh asks for a fresh DiscordState (who is in the room).
+	TDiscordRefresh = "refresh"
 )
 
 // DiscordMsg is any message on the follow socket.
@@ -477,6 +558,22 @@ type DiscordMsg struct {
 	Voice   *DiscordVoice `json:"voice,omitempty"`
 	LinkURL string        `json:"linkUrl,omitempty"`
 	Error   string        `json:"error,omitempty"`
+	// State: the room tied to Voice's channel, if any.
+	Room *ChannelRoom `json:"room,omitempty"`
+	// Link: the PKCE-style challenge and the app's local UI port.
+	CodeChallenge string `json:"codeChallenge,omitempty"`
+	Port          int    `json:"port,omitempty"`
+	// LinkCode: the OAuth state and code the browser brought back, and the
+	// verifier behind CodeChallenge.
+	State    string `json:"state,omitempty"`
+	Code     string `json:"code,omitempty"`
+	Verifier string `json:"verifier,omitempty"`
+}
+
+// DiscordChallenge is the CodeChallenge for verifier.
+func DiscordChallenge(verifier string) string {
+	h := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(h[:])
 }
 
 // DiscordVoice is a voice channel and its guild.

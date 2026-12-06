@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"blite/internal/i18n"
+	"blite/internal/identity"
 	"blite/internal/media"
 	"blite/internal/rtc"
 	"blite/internal/server"
@@ -108,11 +109,12 @@ func TestDiagnosticsIncludesLocales(t *testing.T) {
 func TestDiscordChannelSharing(t *testing.T) {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	srv := server.New(server.Config{Log: quiet, ICE: nil})
+	srv.SetChannelCheck(func(_, _ string) bool { return true }) // the bot sees everyone in it
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 	ws := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
 
-	a := New(session.Config{Server: ws, Name: "alice", View: media.ViewCount, Log: quiet}, "none")
+	a := New(session.Config{Server: ws, Name: "alice", View: media.ViewCount, Log: quiet, Identity: identity.Ephemeral()}, "none")
 	defer a.Shutdown()
 	a.setDiscord(func(d *Discord) { d.Status, d.ChannelID = "ready", "987654321" })
 
@@ -120,18 +122,25 @@ func TestDiscordChannelSharing(t *testing.T) {
 	if err := a.GoLiveInChannel(ctx, "", false); err != nil {
 		t.Fatal(err)
 	}
-	cr := a.lookupChannel(ctx, "987654321")
+	cr, _ := srv.Rooms().Channel("987654321")
 	if cr.Room == "" || !slices.Equal(cr.Members, []string{"alice"}) || len(cr.Sharers) != 0 {
 		t.Fatalf("before sharing: %+v", cr)
+	}
+	if pub := a.lookupChannel(ctx, "987654321"); pub.Room != cr.Room || !pub.Open || len(pub.Members) != 0 {
+		t.Fatalf("public lookup: %+v", pub)
+	}
+	sharers := func() []string {
+		cr, _ := srv.Rooms().Channel("987654321")
+		return cr.Sharers
 	}
 
 	if err := a.SetSource(string(media.SourceTest)); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
-	for !slices.Equal(a.lookupChannel(ctx, "987654321").Sharers, []string{"alice"}) {
+	for !slices.Equal(sharers(), []string{"alice"}) {
 		if time.Now().After(deadline) {
-			t.Fatalf("sharer not reported: %+v", a.lookupChannel(ctx, "987654321"))
+			t.Fatalf("sharer not reported: %+v", sharers())
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -140,9 +149,9 @@ func TestDiscordChannelSharing(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline = time.Now().Add(2 * time.Second)
-	for len(a.lookupChannel(ctx, "987654321").Sharers) != 0 {
+	for len(sharers()) != 0 {
 		if time.Now().After(deadline) {
-			t.Fatalf("sharer not cleared: %+v", a.lookupChannel(ctx, "987654321"))
+			t.Fatalf("sharer not cleared: %+v", sharers())
 		}
 		time.Sleep(15 * time.Millisecond)
 	}

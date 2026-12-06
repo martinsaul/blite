@@ -134,7 +134,7 @@ func (u *UI) gearMenuItems() []*fyne.MenuItem {
 	autostart.Disabled = u.st.Autostart == nil
 
 	var unlink *fyne.MenuItem
-	if dc, ok := u.a.(discordBackend); ok && u.st.Discord != nil && u.st.Discord.Via == "bot" && u.st.Discord.Status == "ready" {
+	if dc, ok := u.a.(discordBackend); ok && u.st.Discord != nil && u.st.Discord.Status == "ready" {
 		unlink = fyne.NewMenuItem(i18n.L("Disconnect Discord ({{.User}})", i18n.D{"User": u.st.Discord.User}), dc.DiscordUnlink)
 	}
 

@@ -62,6 +62,8 @@ type signalMsg struct {
 	// End-to-end encryption (e2ee.go).
 	KX  *kxMsg  `json:"kx,omitempty"`
 	Key *keyMsg `json:"key,omitempty"`
+	// Prints: the sender's video fingerprints (prints.go).
+	Prints *printsMsg `json:"prints,omitempty"`
 }
 
 // Options configure a Mesh.
@@ -100,7 +102,7 @@ type Options struct {
 	// against the idKey the server announced for them. Required.
 	Identity identity.Key
 	// OnTopology is told when the relay changes (relay mode on, off, or
-	// handed over).
+	// handed over), and when a speed test of ours finished.
 	OnTopology func()
 	// OnRelayRefused is told when the server refuses our volunteering: an
 	// older client in the room can't do relay mode.
@@ -118,9 +120,14 @@ type Options struct {
 	// UploadKbps (relay) caps what renditions may add to our upload
 	// (0 = no cap).
 	UploadKbps int
+	// SpeedTest: have the server measure our upload while we volunteer
+	// (speedtest.go).
+	SpeedTest bool
 	// OnSending is told what a provider now sends us of origin: height
 	// (0 = nothing), its top, and whether congestion is why it's lower.
 	OnSending func(origin string, height, top int, congested bool)
+	// OnVerify is told that a relay was caught altering origin's video.
+	OnVerify func(origin string)
 	// OnRenamed is told a member's new display name.
 	OnRenamed func(peerID, name string)
 	// OnKeyChanged is told when a member's identity key changes (on resume,
@@ -130,6 +137,15 @@ type Options struct {
 	OnOwner func(peerID string)
 	// OnKicked is told the owner (by name) removed us; ban: for good.
 	OnKicked func(by string, ban bool)
+	// OnEncrypted is told when the owner turns end-to-end encryption on
+	// mid-session.
+	OnEncrypted func()
+	// OnEncryptRefused is told the names of the members whose builds kept
+	// the room from being encrypted.
+	OnEncryptRefused func(names []string)
+	// OnE2EEDowngrade is told when the server says an encrypted room is
+	// no longer encrypted. We keep encrypting; the caller should leave.
+	OnE2EEDowngrade func()
 	// ForceRelay sets ICETransportPolicy=relay (TURN tests).
 	ForceRelay bool
 	// Build is our client build: the slot count toward peers depends on
@@ -167,11 +183,13 @@ type Mesh struct {
 	done   chan struct{}
 	sigErr error // why signaling ended; set before done is closed
 
-	members       map[string]bool // other members now in the room
-	redials       map[string]int  // connection attempts given up per peer, until one connects
-	builds        map[string]int  // their client builds
+	members       map[string]bool  // other members now in the room
+	earlyKX       map[string]kxMsg // exchange keys that came before the room's upgrade reached us
+	redials       map[string]int   // connection attempts given up per peer, until one connects
+	builds        map[string]int   // their client builds
 	joinedAt      map[string]time.Time
 	plan          proto.Plan           // the relay plan (relay.go)
+	speed         speedState           // our upload speed tests (speedtest.go)
 	topoAt        time.Time            // when the plan last changed relays or homes
 	caps          map[string]int       // our quality wish per member (SetMaxLayer)
 	watchingPeer  map[string]bool      // peers currently watching our shared stream
@@ -196,13 +214,16 @@ type Mesh struct {
 	// HIGH's current frame rate cap for congested single viewer (0 = full).
 	highFPS atomic.Int32
 	rend    renditions
+	prints  printState
+	// originalOnly: never ask relays for re-encoded copies.
+	originalOnly atomic.Bool
 	// statsMu keeps GetStats and Close of a PeerConnection apart: Pion
 	// races between the two.
 	statsMu  sync.RWMutex
-	peerCbMu sync.Mutex // serializes OnPeer callbacks so stale events can't follow "gone"
-	port     int        // our UDP port with opt.Port
-	release  sync.Once  // of opt.Port
-	crypt    *crypt     // nil = the room's media isn't encrypted end to end
+	peerCbMu sync.Mutex            // serializes OnPeer callbacks so stale events can't follow "gone"
+	port     int                   // our UDP port with opt.Port
+	release  sync.Once             // of opt.Port
+	crypt    atomic.Pointer[crypt] // nil = the room's media isn't encrypted end to end (yet)
 }
 
 // closePC marks r closing and closes its PeerConnection, never during Stats.
@@ -351,7 +372,7 @@ func New(sig *sigclient.Client, opt Options) (*Mesh, error) {
 		m.plan = planFromTopology(proto.Topology{Queue: w.RelayQueue, Paused: w.RelayPaused, Waiting: w.RelayWaiting})
 	}
 	if sig.Welcome.E2EE {
-		m.crypt = newCrypt(sig.Welcome.PeerID)
+		m.crypt.Store(newCrypt(sig.Welcome.PeerID))
 	}
 	m.relaying = m.amRelayLocked()
 	m.rend.init()
@@ -376,7 +397,7 @@ func New(sig *sigclient.Client, opt Options) (*Mesh, error) {
 		m.builds[p.PeerID] = p.Build
 		m.members[p.PeerID] = true
 	}
-	if m.crypt != nil {
+	if m.crypt.Load() != nil {
 		for _, p := range peers {
 			m.sendKX(p.PeerID)
 		}
@@ -394,6 +415,7 @@ func New(sig *sigclient.Client, opt Options) (*Mesh, error) {
 	go m.loop()
 	go m.pruneLoop()
 	go m.capsLoop()
+	go m.printsLoop()
 	return m, nil
 }
 
@@ -568,11 +590,11 @@ func (m *Mesh) loop() {
 			m.mu.Unlock()
 			if rekeyed {
 				m.keyChanged([]string{ev.Joined.PeerID})
-				if m.crypt != nil {
+				if m.crypt.Load() != nil {
 					m.cryptRotate()
 				}
 			}
-			if m.crypt != nil {
+			if m.crypt.Load() != nil {
 				m.sendKX(ev.Joined.PeerID)
 			}
 			// The newcomer will offer; nothing to do until it does. As relay,
@@ -608,7 +630,7 @@ func (m *Mesh) loop() {
 			delete(m.redials, ev.Left)
 			m.mu.Unlock()
 			m.drop(ev.Left, wasMember)
-			if m.crypt != nil {
+			if m.crypt.Load() != nil {
 				m.cryptLeft(ev.Left)
 			}
 			m.assignAllSlots()
@@ -638,11 +660,20 @@ func (m *Mesh) loop() {
 			if m.opt.OnKicked != nil {
 				m.opt.OnKicked(ev.Kicked.By, ev.Kicked.Ban)
 			}
+		case ev.SpeedTest != "":
+			go m.runSpeedTest(ev.SpeedTest)
 		case ev.RelayRefused:
 			if m.opt.OnRelayRefused != nil {
 				m.opt.OnRelayRefused()
 			}
+		case ev.Encrypted != nil:
+			m.gotEncrypted(*ev.Encrypted)
+		case ev.EncryptRefused != nil:
+			if m.opt.OnEncryptRefused != nil {
+				m.opt.OnEncryptRefused(m.namesOf(ev.EncryptRefused))
+			}
 		case ev.Resumed != nil:
+			m.speedTestSoon(time.Now())
 			// Back on signaling: forget peers that left while we were away.
 			present := map[string]bool{}
 			var joined, keyChanged, renamed []proto.Peer
@@ -706,9 +737,9 @@ func (m *Mesh) loop() {
 				m.drop(id, true)
 			}
 			m.keyChanged(changedIDs)
-			if m.crypt != nil {
+			if m.crypt.Load() != nil {
 				for _, id := range gone {
-					m.cryptForget(id, m.crypt.grace)
+					m.cryptForget(id, m.crypt.Load().grace)
 				}
 				if len(gone) > 0 || len(keyChanged) > 0 {
 					m.cryptRotate()
@@ -1799,15 +1830,21 @@ func (m *Mesh) handleSignal(s *proto.Signal) error {
 		return nil
 
 	case msg.KX != nil:
-		if m.crypt != nil {
+		if m.crypt.Load() != nil {
 			m.gotKX(from, *msg.KX)
+		} else {
+			m.stashKX(from, *msg.KX)
 		}
 		return nil
 
 	case msg.Key != nil:
-		if m.crypt != nil {
+		if m.crypt.Load() != nil {
 			m.gotKey(from, *msg.Key)
 		}
+		return nil
+
+	case msg.Prints != nil:
+		m.gotPrints(from, *msg.Prints)
 		return nil
 
 	case msg.Bye:
@@ -1971,7 +2008,7 @@ func (m *Mesh) keyChanged(ids []string) {
 	for _, id := range ids {
 		m.dropConn(id)
 		m.forgetDemand(id)
-		if m.crypt != nil {
+		if m.crypt.Load() != nil {
 			m.cryptForget(id, 0)
 		}
 	}
@@ -1992,6 +2029,7 @@ func (m *Mesh) dropConn(id string) (name string, had bool) {
 	m.mu.Unlock()
 	m.stopTranscoder(id)
 	m.forgetView(id)
+	m.forgetPrints(id)
 	m.forgetProviders()
 	if r != nil {
 		m.closePC(r)

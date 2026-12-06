@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,9 +27,12 @@ import (
 )
 
 // Discord links: a user ties their install (identity key) to their Discord
-// account once, in the browser (OAuth2, scope identify). While their app
-// is connected to GET /v1/discord/follow, the bot follows their voice
-// channel; nobody else's (discordbot).
+// account once, in the browser (OAuth2, scope identify). The browser hands
+// the code to the app on its own computer (loopback), and the app brings it
+// back with a verifier only it knows, so a link can't be finished by
+// whoever the consent page was sent to. While their app is connected to
+// GET /v1/discord/follow, the bot follows their voice channel; nobody
+// else's (discordbot).
 
 // discordAPI is Discord's REST API (a var for tests).
 var discordAPI = "https://discord.com/api/v10"
@@ -137,8 +142,9 @@ func (f *follower) send(m proto.DiscordMsg) {
 }
 
 const (
-	maxDiscordPending = 10000
-	discordMsgPerMin  = 5
+	maxDiscordPending    = 10000
+	discordMsgPerMin     = 5
+	discordRefreshPerMin = 20
 )
 
 // discordFollow is the server's side of Discord following.
@@ -146,6 +152,10 @@ type discordFollow struct {
 	bot        *discordbot.Bot
 	links      *discordLinks
 	maxPending int
+	// voice is what the bot sees of a user (bot.Voice; a var for tests).
+	voice func(user string) (discordbot.Voice, bool)
+	// room is the room tied to a voice channel.
+	room func(channel string) (proto.ChannelRoom, bool)
 
 	mu           sync.Mutex
 	byUser       map[string]map[*follower]bool // linked followers
@@ -155,8 +165,10 @@ type discordFollow struct {
 }
 
 type pendingLink struct {
-	key     string
-	expires time.Time
+	key       string
+	challenge string // proto.DiscordChallenge of the app's verifier
+	port      int    // the app's local UI port
+	expires   time.Time
 }
 
 func newDiscordFollow(s *Server) *discordFollow {
@@ -173,6 +185,8 @@ func newDiscordFollow(s *Server) *discordFollow {
 		pendingByKey: map[string]string{},
 	}
 	d.bot = &discordbot.Bot{Token: s.cfg.DiscordBotToken, Log: s.cfg.Log, Active: d.active, OnVoice: d.onVoice}
+	d.voice = d.bot.Voice
+	d.room = func(id string) (proto.ChannelRoom, bool) { return s.rooms.Channel(id) }
 	return d
 }
 
@@ -220,10 +234,24 @@ func (d *discordFollow) state(f *follower) proto.DiscordMsg {
 		return m
 	}
 	m.Linked, m.User = true, l.Name
-	if v, ok := d.bot.Voice(l.User); ok {
+	if v, ok := d.voice(l.User); ok {
 		m.Voice = &proto.DiscordVoice{GuildID: v.GuildID, Guild: v.Guild, ChannelID: v.ChannelID, Channel: v.Channel}
+		if cr, ok := d.room(v.ChannelID); ok {
+			m.Room = &cr
+		}
 	}
 	return m
+}
+
+// inChannel reports whether key is linked and the bot sees its Discord
+// user in voice channel id now.
+func (d *discordFollow) inChannel(key, id string) bool {
+	l, ok := d.links.get(key)
+	if !ok || id == "" {
+		return false
+	}
+	v, ok := d.voice(l.User)
+	return ok && v.ChannelID == id
 }
 
 // follow adds f under user (""= not linked); the first app of a user
@@ -302,9 +330,16 @@ func (s *Server) discordRedirect() string {
 	return siteURL + "/v1/discord/linked"
 }
 
+// validLinkRequest reports whether a link request carries a challenge and
+// a port to send the browser back to.
+func validLinkRequest(challenge string, port int) bool {
+	b, err := base64.RawURLEncoding.DecodeString(challenge)
+	return err == nil && len(b) == 32 && port > 0 && port < 65536
+}
+
 // linkURL starts linking key: the Discord page to open in a browser, or ""
 // when the pending map is full.
-func (s *Server) linkURL(key string) string {
+func (s *Server) linkURL(key, challenge string, port int) string {
 	d := s.discord
 	st := randomToken()
 	now := time.Now()
@@ -320,7 +355,7 @@ func (s *Server) linkURL(key string) string {
 			return ""
 		}
 	}
-	d.pending[st] = pendingLink{key: key, expires: now.Add(15 * time.Minute)}
+	d.pending[st] = pendingLink{key: key, challenge: challenge, port: port, expires: now.Add(15 * time.Minute)}
 	d.pendingByKey[key] = st
 	d.mu.Unlock()
 	q := url.Values{
@@ -415,7 +450,9 @@ func (s *Server) handleDiscordFollow(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	linkLim := ratelimit.New(discordMsgPerMin, time.Minute)
+	codeLim := ratelimit.New(discordMsgPerMin, time.Minute)
 	unlinkLim := ratelimit.New(discordMsgPerMin, time.Minute)
+	refreshLim := ratelimit.New(discordRefreshPerMin, time.Minute)
 	for {
 		m, err := read()
 		if err != nil {
@@ -427,13 +464,35 @@ func (s *Server) handleDiscordFollow(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			linkLim.Add("")
-			if u := s.linkURL(f.key); u != "" {
+			if !validLinkRequest(m.CodeChallenge, m.Port) {
+				st := d.state(f) // an app from before loopback linking
+				st.Error = proto.ErrUpdateRequired
+				f.send(st)
+				continue
+			}
+			if u := s.linkURL(f.key, m.CodeChallenge, m.Port); u != "" {
 				f.send(proto.DiscordMsg{T: proto.TDiscordState, LinkURL: u})
 			} else {
 				st := d.state(f)
 				st.Error = proto.ErrRateLimited
 				f.send(st)
 			}
+		case proto.TDiscordLinkCode:
+			if codeLim.Blocked("") {
+				continue
+			}
+			codeLim.Add("")
+			if code := s.finishLink(ctx, f.key, m); code != "" {
+				st := d.state(f)
+				st.Error = code
+				f.send(st)
+			}
+		case proto.TDiscordRefresh:
+			if refreshLim.Blocked("") {
+				continue
+			}
+			refreshLim.Add("")
+			f.send(d.state(f))
 		case proto.TDiscordUnlink:
 			if unlinkLim.Blocked("") {
 				continue
@@ -447,8 +506,48 @@ func (s *Server) handleDiscordFollow(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleDiscordLinked is where Discord sends the browser back: it ties the
-// account to the install that asked and tells its app.
+// takeLink removes and returns the pending link for state, if it is key's
+// and hasn't expired.
+func (d *discordFollow) takeLink(state, key string) (pendingLink, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	p, ok := d.pending[state]
+	if !ok || p.key != key {
+		return pendingLink{}, false
+	}
+	delete(d.pending, state)
+	if d.pendingByKey[key] == state {
+		delete(d.pendingByKey, key)
+	}
+	return p, time.Now().Before(p.expires)
+}
+
+// finishLink links key with the code its app brought back from the
+// browser, if the verifier matches the link's challenge. It returns ""
+// or an error code for the app. A state is good for one try.
+func (s *Server) finishLink(ctx context.Context, key string, m proto.DiscordMsg) string {
+	d := s.discord
+	p, ok := d.takeLink(m.State, key)
+	if !ok || m.Code == "" || m.Verifier == "" ||
+		subtle.ConstantTimeCompare([]byte(proto.DiscordChallenge(m.Verifier)), []byte(p.challenge)) != 1 {
+		return proto.ErrBadRequest
+	}
+	user, name, err := s.discordIdentify(ctx, m.Code)
+	if err != nil {
+		s.cfg.Log.Warn("discord link", "err", err)
+		return proto.ErrBadRequest
+	}
+	if _, err := d.links.set(key, &discordLink{User: user, Name: name, At: time.Now().UTC()}); err != nil {
+		s.cfg.Log.Error("discord link", "err", err)
+		return proto.ErrBadRequest
+	}
+	d.relink(ctx, key)
+	return ""
+}
+
+// handleDiscordLinked is where Discord sends the browser back: it sends
+// the browser on to the app that asked, on this computer's loopback. The
+// code is exchanged only when that app brings it back with its verifier.
 func (s *Server) handleDiscordLinked(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientKey(r)
 	if s.lookIP.Blocked(ip) {
@@ -460,12 +559,6 @@ func (s *Server) handleDiscordLinked(w http.ResponseWriter, r *http.Request) {
 	st := r.URL.Query().Get("state")
 	d.mu.Lock()
 	p, ok := d.pending[st]
-	if ok {
-		delete(d.pending, st)
-		if d.pendingByKey[p.key] == st {
-			delete(d.pendingByKey, p.key)
-		}
-	}
 	d.mu.Unlock()
 	if !ok || time.Now().After(p.expires) {
 		linkedPage(w, http.StatusBadRequest, "This link has expired. Click Connect Discord in Bellion Share again.")
@@ -476,19 +569,10 @@ func (s *Server) handleDiscordLinked(w http.ResponseWriter, r *http.Request) {
 		linkedPage(w, http.StatusBadRequest, "Discord wasn't connected. You can close this tab.")
 		return
 	}
-	user, name, err := s.discordIdentify(r.Context(), code)
-	if err != nil {
-		s.cfg.Log.Warn("discord link", "err", err)
-		linkedPage(w, http.StatusBadGateway, "Discord didn't answer. Click Connect Discord in Bellion Share to try again.")
-		return
-	}
-	if _, err := d.links.set(p.key, &discordLink{User: user, Name: name, At: time.Now().UTC()}); err != nil {
-		s.cfg.Log.Error("discord link", "err", err)
-		linkedPage(w, http.StatusInternalServerError, "The server couldn't save the link. Please try again later.")
-		return
-	}
-	d.relink(r.Context(), p.key)
-	linkedPage(w, http.StatusOK, "Discord is connected. You can close this tab and go back to Bellion Share.")
+	q := url.Values{"state": {st}, "code": {code}}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	http.Redirect(w, r, "http://127.0.0.1:"+strconv.Itoa(p.port)+"/discord-done?"+q.Encode(), http.StatusSeeOther)
 }
 
 // discordIdentify exchanges an OAuth code for the user's Discord id and name.
@@ -535,6 +619,7 @@ func (s *Server) discordIdentify(ctx context.Context, code string) (id, name str
 }
 
 func linkedPage(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)

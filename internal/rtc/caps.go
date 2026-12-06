@@ -19,16 +19,24 @@ const (
 
 // relayCaps is what we would report now.
 func (m *Mesh) relayCaps() proto.Caps {
-	c := proto.Caps{CPUFree: -1, Reach: m.reach(), Uptime: int(time.Since(m.started).Seconds())}
-	if m.opt.UploadKbps > 0 {
-		c.UpKbps, c.UpSource = m.opt.UploadKbps, "declared"
-	} else if peak := int(m.rend.peakKbps.Load()); peak > 0 {
-		c.UpKbps, c.UpSource = peak, "passive"
-	}
+	c := proto.Caps{CPUFree: -1, Reach: m.reach(), Uptime: int(time.Since(m.started).Seconds()), Direct: true}
+	c.UpKbps, c.UpSource = upCaps(int(m.rend.peakKbps.Load()), m.opt.UploadKbps)
 	if m.opt.CPUFree != nil {
 		c.CPUFree = m.opt.CPUFree()
 	}
 	return c
+}
+
+// upCaps is the upload we report: the measured peak, or our upload limit
+// when that is lower (a limit can only make us a smaller relay).
+func upCaps(peak, limit int) (int, string) {
+	switch {
+	case limit > 0 && (peak <= 0 || limit < peak):
+		return limit, "declared"
+	case peak > 0:
+		return peak, "passive"
+	}
+	return 0, ""
 }
 
 // reach is how peers reach us, from our connected candidate pairs: public
@@ -80,6 +88,7 @@ func (m *Mesh) capsLoop() {
 			return
 		case <-t.C:
 		}
+		m.maybeSpeedTest(time.Now())
 		c := m.relayCaps()
 		if (sentAt.IsZero() || capsChanged(sent, c)) && time.Since(sentAt) >= capsMinGap {
 			if m.sig.Caps(c) == nil {

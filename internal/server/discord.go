@@ -8,14 +8,17 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+
+	"blite/internal/proto"
 )
 
 // handleChannel tells people in a Discord voice channel which room is tied
-// to it, who is in it, and who is sharing (proto.ChannelRoom): 404 when
-// none. Anyone can ask: being in the channel is enough, the server doesn't
-// check it.
+// to it and whether it needs a password: 404 when none. Anyone can ask, so
+// it says nothing about who is in it (a linked user in the channel gets
+// that on the follow socket).
 func (s *Server) handleChannel(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientKey(r)
 	if s.lookIP.Blocked(ip) {
@@ -30,7 +33,7 @@ func (s *Server) handleChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(cr)
+	json.NewEncoder(w).Encode(proto.ChannelRoom{Room: cr.Room, Open: cr.Open})
 }
 
 // discordTokenURL is Discord's OAuth2 token endpoint (a var for tests).
@@ -74,8 +77,7 @@ func (s *Server) handleDiscordToken(w http.ResponseWriter, r *http.Request) {
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(res.Body, 512))
-		s.cfg.Log.Warn("discord token", "status", res.Status, "body", string(b))
+		s.cfg.Log.Warn("discord token", "status", res.StatusCode)
 		http.Error(w, "discord refused", http.StatusBadGateway)
 		return
 	}
@@ -91,6 +93,21 @@ const (
 	discordResponseChannelMsg    = 4
 	discordFlagEphemeral         = 1 << 6
 )
+
+// maxInteractionSkew is how far an interaction's timestamp may be from now
+// (replays of an old signed request are refused).
+const maxInteractionSkew = 5 * time.Second
+
+// freshTimestamp reports whether ts (Unix seconds) is within
+// maxInteractionSkew of now.
+func freshTimestamp(ts string, now time.Time) bool {
+	sec, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		return false
+	}
+	d := now.Sub(time.Unix(sec, 0))
+	return d <= maxInteractionSkew && d >= -maxInteractionSkew
+}
 
 // handleDiscordInteraction serves Discord HTTP Interactions (slash commands)
 // without a Gateway bot, verifying Ed25519 signatures against s.discordPubKey.
@@ -108,6 +125,10 @@ func (s *Server) handleDiscordInteraction(w http.ResponseWriter, r *http.Request
 	ts := r.Header.Get("X-Signature-Timestamp")
 	if ts == "" || err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(s.discordPubKey, append([]byte(ts), body...), sig) {
 		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
+	}
+	if !freshTimestamp(ts, s.nowTime()) {
+		http.Error(w, "stale timestamp", http.StatusUnauthorized)
 		return
 	}
 

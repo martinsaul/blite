@@ -194,7 +194,7 @@ func main() {
 	if err != nil {
 		fatal(log, "server", err)
 	}
-	cfg := session.Config{Server: srv, Name: *name, Client: clientMeta(), View: media.ViewKind(*view), Encoder: *encoder, Relay: *relay, UploadKbps: *upKbps, E2EE: *e2eeFlag, Log: log}
+	cfg := session.Config{Server: srv, Name: *name, Client: clientMeta(), View: media.ViewKind(*view), Encoder: *encoder, Relay: *relay, UploadKbps: *upKbps, SpeedTest: true, E2EE: *e2eeFlag, Log: log}
 	cfg.Name = orDefault(identity.CleanName(cfg.Name), identity.FriendlyName()) // '#' is reserved for the tag
 	// openPort opens our UDP port (nil = off); when mapRouter is true it also
 	// maps the port on the router until Close.
@@ -490,6 +490,7 @@ func runTray(cfg session.Config, log *slog.Logger, link string, src media.Source
 	if err != nil {
 		fatal(log, "local UI", err)
 	}
+	a.SetUIPort(srv.Port)
 	pid := os.Getpid()
 	if err := app.WriteInstance(app.Instance{Port: srv.Port, Token: srv.Token, PID: pid}); err != nil {
 		log.Warn("instance file", "err", err)

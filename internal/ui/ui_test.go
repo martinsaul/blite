@@ -3,10 +3,12 @@ package ui
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,20 +18,27 @@ import (
 
 type fake struct {
 	Broadcaster
-	created   int
-	watched   []string
-	autoWatch []bool
-	peerQual  string
-	kicks     []string
-	kickErr   error
+	created    int
+	watched    []string
+	autoWatch  []bool
+	peerQual   string
+	kicks      []string
+	kickErr    error
+	encrypts   int
+	encryptErr error
+	done       []string // DiscordDone calls: state=code
 }
 
 func (f *fake) State() any                                 { return map[string]int{"created": f.created} }
 func (f *fake) Create(context.Context, string, bool) error { f.created++; return nil }
 func (f *fake) JoinLink(context.Context, string) error     { return nil }
 func (f *fake) ShowUI()                                    {}
-func (f *fake) Leave()                                     {}
-func (f *fake) SetSource(string) error                     { return nil }
+func (f *fake) DiscordDone(_ context.Context, state, code string) (string, bool) {
+	f.done = append(f.done, state+"="+code)
+	return "<b>" + state + "</b>", state == "good"
+}
+func (f *fake) Leave()                 {}
+func (f *fake) SetSource(string) error { return nil }
 
 func start(t *testing.T) (*Server, *fake, string) {
 	t.Helper()
@@ -124,6 +133,7 @@ func (f *fake) Sources() any                                        { return nil
 func (f *fake) SetPeer(_ string, q string, _ float64, _ bool) error { f.peerQual = q; return nil }
 func (f *fake) Volunteer(bool) error                                { return nil }
 func (f *fake) Transfer(string) error                               { return nil }
+func (f *fake) Encrypt() error                                      { f.encrypts++; return f.encryptErr }
 func (f *fake) SetName(string) error                                { return nil }
 func (f *fake) Kick(id string, ban bool) error {
 	tag := id
@@ -146,6 +156,7 @@ func (f *fake) Pin(string) error                                     { return ni
 func (f *fake) SetAutoWatch(on bool) error                           { f.autoWatch = append(f.autoWatch, on); return nil }
 func (f *fake) SetPlaySounds(bool) error                             { return nil }
 func (f *fake) SetVoiceInSystem(bool) error                          { return nil }
+func (f *fake) SetOriginalOnly(bool) error                           { return nil }
 func (f *fake) SetHideChangelog(bool) error                          { return nil }
 func (f *fake) SetPortMap(bool) error                                { return nil }
 func (f *fake) SendLogsNow(context.Context, bool) error              { return nil }
@@ -193,7 +204,7 @@ func TestLegacyWebUIUpdatedAPI(t *testing.T) {
 			t.Errorf("index.html still contains obsolete element %q", dead)
 		}
 	}
-	for _, want := range []string{"/api/watch", "/api/autowatch", `["auto", "Best"]`, `["low", "Low"]`} {
+	for _, want := range []string{"/api/watch", "/api/autowatch", `["auto", t("Best")]`, `["low", t("Low")]`} {
 		if !strings.Contains(appJS, want) {
 			t.Errorf("app.js missing expected control %q", want)
 		}
@@ -317,5 +328,69 @@ func TestKickEndpointAndWebUI(t *testing.T) {
 	}
 	if len(be.kicks) != 3 || be.kicks[0] != "p1" || be.kicks[1] != "p1" || be.kicks[2] != "p1:ban" {
 		t.Fatalf("kicks = %v", be.kicks)
+	}
+}
+
+// The call screen has the padlock and the unencrypted warning, and
+// /api/encrypt turns encryption on, passing a refusal back.
+func TestEncryptEndpointAndWebUI(t *testing.T) {
+	s, be, base := start(t)
+	c := noRedirect()
+	r := do(t, c, "GET", s.URL(), nil)
+	ck := r.Cookies()[0]
+	call := func(method, path string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest(method, base+path, strings.NewReader("{}"))
+		req.Header.Set("Cookie", ck.Name+"="+ck.Value)
+		req.Header.Set("X-Blite", "1")
+		res, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+	if code, _ := call("POST", "/api/encrypt"); code != 200 || be.encrypts != 1 {
+		t.Fatalf("encrypt = %d, %d calls", code, be.encrypts)
+	}
+	be.encryptErr = errors.New("Encryption can't be turned on: Alex must update Bellion Share first.")
+	if code, body := call("POST", "/api/encrypt"); code != 400 || !strings.Contains(body, "Alex") {
+		t.Fatalf("refused encrypt = %d %q", code, body)
+	}
+	_, html := call("GET", "/")
+	_, js := call("GET", "/static/app.js")
+	for _, want := range []string{`id="padlock"`, `id="unencrypted"`, `id="toast"`} {
+		if !strings.Contains(html, want) {
+			t.Errorf("index.html lacks %s", want)
+		}
+	}
+	for _, want := range []string{"/api/encrypt", "This can't be turned off.", "Unencrypted connection"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js lacks %q", want)
+		}
+	}
+}
+
+func TestDiscordDone(t *testing.T) {
+	_, be, base := start(t)
+	// No cookie: the browser comes back from Discord's page.
+	res, err := http.Get(base + "/discord-done?state=good&code=c0de")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 || !strings.Contains(string(b), "&lt;b&gt;good") {
+		t.Fatalf("done: %d %s", res.StatusCode, b)
+	}
+	if r := do(t, http.DefaultClient, "GET", base+"/discord-done?state=other&code=c0de", nil); r.StatusCode != 400 {
+		t.Fatalf("unknown state: %d", r.StatusCode)
+	}
+	if r := do(t, http.DefaultClient, "GET", base+"/discord-done?state=good&code=c0de", map[string]string{"Host": "evil.example:80"}); r.StatusCode != http.StatusMisdirectedRequest {
+		t.Fatalf("foreign host: %d", r.StatusCode)
+	}
+	if !slices.Equal(be.done, []string{"good=c0de", "other=c0de"}) {
+		t.Fatalf("calls %v", be.done)
 	}
 }

@@ -24,6 +24,9 @@ const androidPackage = "io.saul.bellion"
 // doesn't change between versions: a new key would be a new app to Android.
 const androidCertSHA256 = "28:57:9D:C3:73:7F:64:50:E5:4D:3E:6B:58:C2:FD:B9:C2:0E:C8:A5:E8:E1:05:CF:0E:E9:F9:14:A7:19:FC:4D"
 
+// apkURLPrefix is where android-publish.sh puts the APKs.
+const apkURLPrefix = siteURL + "/download/"
+
 // androidRelease is the manifest android-publish.sh writes.
 type androidRelease struct {
 	VersionName string    `json:"versionName"`
@@ -90,8 +93,12 @@ func fetchAndroid(ctx context.Context, url string) (*androidRelease, error) {
 	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&rel); err != nil {
 		return nil, err
 	}
-	if rel.VersionName == "" || rel.VersionCode <= 0 || !strings.HasPrefix(rel.URL, "https://") {
+	if rel.VersionName == "" || rel.VersionCode <= 0 || rel.URL == "" {
 		return nil, fmt.Errorf("%s: incomplete manifest", url)
+	}
+	// The manifest isn't signed: link only APKs on our own site.
+	if !strings.HasPrefix(rel.URL, apkURLPrefix) || strings.Contains(rel.URL, "..") {
+		return nil, fmt.Errorf("%s: APK URL %q is not under %s", url, rel.URL, apkURLPrefix)
 	}
 	return &rel, nil
 }

@@ -109,6 +109,10 @@ type Config struct {
 	// builds (molt). Empty UpdateURL = no download page.
 	UpdateURL     string
 	UpdateChannel string
+	// UpdateKeys are the release signing keys the app trusts. The download
+	// page only offers builds whose manifest verifies against them (none
+	// without keys).
+	UpdateKeys []ed25519.PublicKey
 	// AndroidManifest is the URL of the Android app's manifest
 	// (android.json, written by blite-ops aws/android-publish.sh) the
 	// download page offers the APK from. Empty = no Android download.
@@ -149,7 +153,8 @@ type Server struct {
 	releases        *releases    // the download page (nil = off)
 	android         *androidInfo // the Android APK on the download page (nil = off)
 	discordPubKey   ed25519.PublicKey
-	discord         *discordFollow // nil = no Discord bot
+	discord         *discordFollow            // nil = no Discord bot
+	channelCheck    func(key, id string) bool // SetChannelCheck
 	started         time.Time
 	firstMsgTimeout time.Duration
 	idleTimeout     time.Duration
@@ -157,6 +162,7 @@ type Server struct {
 	connMu          sync.Mutex
 	conns           int
 	connsIP         map[string]int
+	speed           *speedTests
 	reportMu        sync.Mutex
 	reportSem       chan struct{} // reports being read and stored at once
 	saveMu          sync.Mutex    // one SaveState at a time; guards blueGreen's mode changes
@@ -210,6 +216,7 @@ func New(cfg Config) *Server {
 		sweepEvery:      5 * time.Second,
 		connsIP:         map[string]int{},
 		reportSem:       make(chan struct{}, maxReportsAtOnce),
+		speed:           newSpeedTests(),
 	}
 	s.rooms.MaxPeers = cfg.MaxPeers
 	s.rooms.MaxRooms = cfg.MaxRooms
@@ -217,6 +224,7 @@ func New(cfg Config) *Server {
 		s.mode.Store(persistDeferred)
 	}
 	s.mux.HandleFunc("GET /ws", s.handleWS)
+	s.mux.HandleFunc("POST "+proto.SpeedTestPath, s.handleSpeedTest)
 	s.mux.HandleFunc("GET /j/{code}", s.handleJoinPage)
 	s.mux.HandleFunc("GET /static/join.js", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
@@ -269,7 +277,10 @@ func New(cfg Config) *Server {
 		http.Redirect(w, r, "/docs", http.StatusMovedPermanently)
 	})
 	if cfg.UpdateURL != "" {
-		s.releases = &releases{base: cfg.UpdateURL, channel: cfg.UpdateChannel}
+		s.releases = &releases{base: cfg.UpdateURL, channel: cfg.UpdateChannel, keys: cfg.UpdateKeys, log: cfg.Log}
+		if len(cfg.UpdateKeys) == 0 {
+			cfg.Log.Warn("download page: no update signing keys, so no builds are offered")
+		}
 		if cfg.AndroidManifest != "" {
 			s.android = &androidInfo{url: cfg.AndroidManifest}
 		}
@@ -288,7 +299,37 @@ func New(cfg Config) *Server {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	// The site pages' baseline; pages with inline parts (/j/) set their own.
+	w.Header().Set("Content-Security-Policy", siteCSP)
+	if s.isHTTPS(r) {
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// siteCSP is the Content-Security-Policy of the site pages.
+const siteCSP = "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
+
+// isHTTPS reports whether the client reached us over HTTPS: directly, or
+// through a trusted reverse proxy that says so in X-Forwarded-Proto.
+func (s *Server) isHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if !s.cfg.TrustProxy {
+		return false
+	}
+	if len(s.cfg.TrustedProxies) > 0 {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		if !s.trustedProxy(host) {
+			return false
+		}
+	}
+	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
 }
 
 // Run sweeps expired resume slots and rate-limit state, and saves the
@@ -347,6 +388,7 @@ func (s *Server) Run(ctx context.Context) {
 			s.reportIP.Sweep()
 			s.lookIP.Sweep()
 			s.pwIP.Sweep()
+			s.speed.sweep(time.Now())
 			s.proofs.Sweep(s.nowTime().Unix())
 			if s.discord != nil {
 				s.discord.sweepPending()
@@ -434,10 +476,14 @@ type conn struct {
 	out    chan []byte
 	closed chan struct{}
 	once   sync.Once
+	addr   string // client IP (clientIP), for room bans; never sent or logged
 
 	relayMu sync.Mutex
 	relayIn map[string]*rate.Limiter // byte budget per sending member
 }
+
+// Addr is the client's IP address (room.addressed).
+func (c *conn) Addr() string { return c.addr }
 
 func (c *conn) Send(msg any) bool {
 	b, err := json.Marshal(msg)
@@ -615,7 +661,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	c := &conn{ws: ws, out: make(chan []byte, sendBuffer), closed: make(chan struct{})}
+	c := &conn{ws: ws, out: make(chan []byte, sendBuffer), closed: make(chan struct{}), addr: s.clientIP(r)}
 	go c.writeLoop(ctx)
 	go c.pingLoop(ctx)
 
@@ -755,6 +801,22 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			if err := s.rooms.SetCaps(seat.Room, seat.PeerID, m); err != nil {
 				c.Send(proto.Error{T: proto.TError, Code: err.Error()})
 			}
+		case proto.TRelayAvoid:
+			var m proto.RelayAvoid
+			if json.Unmarshal(data, &m) != nil {
+				c.Send(proto.Error{T: proto.TError, Code: proto.ErrBadRequest})
+				continue
+			}
+			if err := s.rooms.AvoidRelay(seat.Room, seat.PeerID, m.Relay); err != nil {
+				c.Send(proto.Error{T: proto.TError, Code: err.Error()})
+			}
+		case proto.TSpeedTest:
+			tok, code := s.speed.grant(s.rooms, seat.Room, seat.PeerID, time.Now())
+			if code != "" {
+				c.Send(proto.Error{T: proto.TError, Code: code})
+				continue
+			}
+			c.Send(proto.SpeedTest{T: proto.TSpeedTest, Token: tok})
 		case proto.TRename:
 			var m proto.Rename
 			if json.Unmarshal(data, &m) != nil {
@@ -793,6 +855,15 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			} else {
 				s.cfg.Log.Info("kicked", "ban", m.Ban)
 			}
+		case proto.TEncrypt:
+			var blocked *room.E2EEBlocked
+			if err := s.rooms.Encrypt(seat.Room, seat.PeerID); errors.As(err, &blocked) {
+				c.Send(proto.Error{T: proto.TError, Code: err.Error(), Peers: blocked.Peers})
+			} else if err != nil {
+				c.Send(proto.Error{T: proto.TError, Code: err.Error()})
+			} else {
+				s.cfg.Log.Info("encrypted")
+			}
 		case proto.TLeave:
 			var m proto.Leave
 			json.Unmarshal(data, &m)
@@ -803,6 +874,24 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+
+// inChannel reports whether a room may be tied to Discord voice channel
+// id: the creator proved its identity key, that install is linked, and the
+// bot sees its Discord user in that channel.
+func (s *Server) inChannel(key string, proven bool, id string) bool {
+	if !proven {
+		return false
+	}
+	if f := s.channelCheck; f != nil {
+		return f(key, id)
+	}
+	return s.discord != nil && s.discord.inChannel(key, id)
+}
+
+// SetChannelCheck replaces the check that key's linked Discord user is in
+// voice channel id (tests, which have no bot). The identity proof is still
+// needed.
+func (s *Server) SetChannelCheck(f func(key, id string) bool) { s.channelCheck = f }
 
 func build(c *proto.ClientMeta) int {
 	if c == nil {
@@ -857,6 +946,12 @@ func (s *Server) enter(ctx context.Context, t string, data []byte, ip, reqHost s
 				s.pwIP.Add(ip)
 			}
 			proven, proofK, proofRecorded, proofErr = s.verifyIDProof(reqHost, proto.TCreate, "", m.IDKey, m.IDProof, m.IDTime)
+			if m.Channel != "" && !s.inChannel(m.IDKey, proven, m.Channel) {
+				if proofRecorded {
+					s.proofs.Delete(proofK)
+				}
+				return fail(proto.ErrNotInChannel)
+			}
 			seat, err = s.rooms.Create(ctx, m.Password, m.Name, m.IDKey, proven, cm.Label(), build(cm), m.E2EE, c)
 			if err == nil && m.Channel != "" {
 				if terr := s.rooms.TieChannel(seat.Room, m.Channel); terr != nil {

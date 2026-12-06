@@ -10,6 +10,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"blite/internal/i18n"
+	"blite/internal/media"
 	"blite/internal/session"
 )
 
@@ -257,7 +258,14 @@ func (p *personPanel) update(m session.Member, isOwner bool) {
 	}
 
 	if m.Pair != "" {
-		p.pathLine.SetText(i18n.L("Network path: {{.Path}}", i18n.D{"Path": m.Pair}))
+		path := i18n.L("Network path: {{.Path}}", i18n.D{"Path": m.Pair})
+		if via := media.ViaText(m.Via, m.ViaReencoded, m.ViaCheck); via != "" && m.Sharing {
+			path += " · " + i18n.L("Video: {{.Via}}", i18n.D{"Via": via})
+		}
+		if tip := relayTip(m); tip != "" {
+			path += " · " + tip
+		}
+		p.pathLine.SetText(path)
 		p.pathLine.Show()
 	} else {
 		p.pathLine.Hide()

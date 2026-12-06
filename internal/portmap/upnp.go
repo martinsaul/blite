@@ -29,8 +29,11 @@ var searchTargets = []string{
 }
 
 // discoverIGD multicasts M-SEARCH from local and returns the LOCATION URLs
-// from gw (or our local subnets if gw is invalid) that answer before ctx ends.
+// from gw that answer before ctx ends.
 func discoverIGD(ctx context.Context, local, gw netip.Addr, dst netip.AddrPort) ([]string, error) {
+	if !gw.IsValid() {
+		return nil, errUnknownGateway
+	}
 	c, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(local, 0)))
 	if err != nil {
 		return nil, err
@@ -41,10 +44,6 @@ func discoverIGD(ctx context.Context, local, gw netip.Addr, dst netip.AddrPort) 
 		if _, err := c.WriteToUDPAddrPort([]byte(msg), dst); err != nil {
 			return nil, err
 		}
-	}
-	var nets []netip.Prefix
-	if !gw.IsValid() {
-		nets = localSubnets()
 	}
 	// Collect for a short while once the first answer arrived: a router may
 	// answer each search target, and other devices answer too.
@@ -59,7 +58,7 @@ func discoverIGD(ctx context.Context, local, gw netip.Addr, dst netip.AddrPort) 
 			break
 		}
 		src := from.Addr().Unmap()
-		if !allowedIGD(src, gw, nets) {
+		if !allowedIGD(src, gw) {
 			continue
 		}
 		resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(buf[:n])), nil)
@@ -82,50 +81,14 @@ func discoverIGD(ctx context.Context, local, gw netip.Addr, dst netip.AddrPort) 
 	return locs, nil
 }
 
-// allowedIGD reports whether src may answer as our IGD: either it is gw, or
-// (when gw is unknown) a private/link-local address on one of nets.
-func allowedIGD(src, gw netip.Addr, nets []netip.Prefix) bool {
-	if gw.IsValid() {
-		return src == gw
-	}
-	if src.IsLoopback() || (!src.IsPrivate() && !src.IsLinkLocalUnicast()) {
-		return false
-	}
-	for _, p := range nets {
-		if p.Contains(src) {
-			return true
-		}
-	}
-	return false
-}
+// errUnknownGateway: without the default gateway any host on the LAN could
+// answer as our router, so we don't use UPnP.
+var errUnknownGateway = errors.New("UPnP: default gateway unknown")
 
-// localSubnets returns the IPv4 non-loopback interface prefixes.
-func localSubnets() []netip.Prefix {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil
-	}
-	var out []netip.Prefix
-	for _, a := range addrs {
-		in, ok := a.(*net.IPNet)
-		if !ok {
-			continue
-		}
-		ip, ok := netip.AddrFromSlice(in.IP)
-		if !ok {
-			continue
-		}
-		ip = ip.Unmap()
-		if !ip.Is4() || ip.IsLoopback() {
-			continue
-		}
-		ones, bits := in.Mask.Size()
-		if bits != 32 || ones <= 0 {
-			continue
-		}
-		out = append(out, netip.PrefixFrom(ip, ones))
-	}
-	return out
+// allowedIGD reports whether src may answer as our IGD: only the known
+// default gateway gw.
+func allowedIGD(src, gw netip.Addr) bool {
+	return gw.IsValid() && src == gw
 }
 
 // sameHostIP reports whether rawURL is an http URL whose literal host IP is want.

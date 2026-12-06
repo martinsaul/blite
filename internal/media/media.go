@@ -531,6 +531,7 @@ type Pipeline struct {
 	wg      sync.WaitGroup
 	once    sync.Once
 	started bool
+	onPrint atomic.Pointer[func(uint64)] // see SetOnPrint
 }
 
 func launch(desc string) (*Pipeline, error) {
@@ -785,6 +786,7 @@ func startVideoChain(src string, chain Chain, layers []Layer, enc encoder, previ
 			"h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! "+
 			"appsink name=out%d sync=false max-buffers=4 drop=false", thin, i, scale, enc.launch(i, l), i))
 	}
+	branches = append(branches, printBranch("t", sourcePrintRate))
 	if preview != "" {
 		// The valves drop everything until SetPreview opens one, so a
 		// preview nobody looks at costs nothing. Two sizes on two
@@ -807,6 +809,10 @@ func startVideoChain(src string, chain Chain, layers []Layer, enc encoder, previ
 	}
 	pc, err := paceCapture(p, hi.FPS)
 	if err != nil {
+		p.Stop()
+		return nil, err
+	}
+	if err := p.goPrints(); err != nil {
 		p.Stop()
 		return nil, err
 	}
@@ -1132,7 +1138,7 @@ func (vs *VideoSource) Stop() {
 		vs.thin.Free()
 		vs.thin = nil
 	}
-	for _, c := range []**gst.Counter{&vs.captured, &vs.dequeued} {
+	for _, c := range []**gst.Counter{&vs.captured, &vs.offered, &vs.dequeued} {
 		if *c != nil {
 			(*c).Free()
 			*c = nil
@@ -1181,7 +1187,9 @@ func StartPlayer(view ViewKind) (*Player, error) {
 		sink = "intervideosink channel=" + channel + " sync=false"
 		scale = playerScale()
 	}
-	desc := videoIn + " ! h264parse ! decodebin ! identity name=decoded ! " + scale + "queue max-size-buffers=2 leaky=downstream ! " + sink
+	// Fingerprints after the scale: a GPU one ends in system memory.
+	desc := videoIn + " ! h264parse ! decodebin ! identity name=decoded ! " + scale + "tee name=pt ! queue max-size-buffers=2 leaky=downstream ! " + sink +
+		"  " + printBranch("pt", viewPrintRate)
 	p, err := launch(desc)
 	if err != nil {
 		return nil, err
@@ -1192,6 +1200,10 @@ func StartPlayer(view ViewKind) (*Player, error) {
 		return nil, err
 	}
 	pl := &Player{Pipeline: p, src: src, Channel: channel, lag: lagGuard{max: videoLagMax, what: "player"}}
+	if err := p.goPrints(); err != nil {
+		p.Stop()
+		return nil, err
+	}
 	if dec, err := p.element("decoded"); err == nil {
 		pl.decoded, _ = dec.CountBuffers()
 	}

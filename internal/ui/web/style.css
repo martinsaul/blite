@@ -44,6 +44,12 @@ select { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-
 .mono { font-family: ui-monospace, "Cascadia Mono", monospace; letter-spacing: .04em; }
 .dot.untrusted { background: var(--danger); }
 .warn { color: var(--danger); font-size: .85rem; }
+/* The call's encryption padlock, bottom right; white = the owner may turn encryption on. */
+.padlock { position: fixed; right: 16px; bottom: 16px; width: 40px; height: 40px; padding: 8px; border-radius: 50%; background: #2a2d36; border-color: #2a2d36; line-height: 0; }
+.padlock svg { width: 24px; height: 24px; fill: #8b93a8; }
+.padlock.can svg { fill: #eef0f7; }
+.padlock:disabled { opacity: 1; cursor: default; }
+.toast { position: fixed; right: 16px; bottom: 68px; max-width: 360px; background: var(--card); border: 1px solid var(--danger); }
 .banner { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: .6rem; padding: .5rem 1rem; background: #fff3cd; color: #664d03; border-bottom: 1px solid #ffe69c; }
 .spinner { width: 14px; height: 14px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }

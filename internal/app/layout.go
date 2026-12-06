@@ -24,6 +24,8 @@ type appSettings struct {
 	PlaySounds *bool `json:"playSounds,omitempty"`
 	// VoiceInSystem: whole-system share audio includes voice chat apps.
 	VoiceInSystem bool `json:"voiceInSystem,omitempty"`
+	// OriginalOnly: never take re-encoded copies of a stream from relays.
+	OriginalOnly bool `json:"originalOnly,omitempty"`
 	// HideChangelog: don't show what changed after an update.
 	HideChangelog bool   `json:"hideChangelog,omitempty"`
 	PortMap       *bool  `json:"portMap,omitempty"`
@@ -383,6 +385,23 @@ func (a *App) SetVoiceInSystem(on bool) error {
 	a.mu.Unlock()
 	if s != nil {
 		s.RefreshAudio(true)
+	}
+	a.bc.Notify()
+	return nil
+}
+
+// SetOriginalOnly implements ui.Backend: "Only accept original video (no
+// re-encoded copies from relays)", kept on disk across sessions.
+func (a *App) SetOriginalOnly(on bool) error {
+	if err := updateSettings(func(st *appSettings) { st.OriginalOnly = on }); err != nil {
+		a.log.Warn("save settings", "err", err)
+	}
+	a.mu.Lock()
+	a.cfg.OriginalOnly = on
+	s := a.sess
+	a.mu.Unlock()
+	if s != nil {
+		s.SetOriginalOnly(on)
 	}
 	a.bc.Notify()
 	return nil

@@ -189,7 +189,7 @@ func TestDiscordFollow(t *testing.T) {
 
 	// Not linked at start: plain HTTP probe offers Connect Discord without opening a socket.
 	d := waitDiscord(t, a, func(d Discord) bool { return d.Status == "login" })
-	if d.Via != "bot" {
+	if d.BotURL == "" {
 		t.Fatalf("probed state %+v", d)
 	}
 	time.Sleep(50 * time.Millisecond)
@@ -203,7 +203,7 @@ func TestDiscordFollow(t *testing.T) {
 	// Clicking Connect Discord opens the socket; already-linked install sets flag without opening browser.
 	a.DiscordLogin()
 	d = waitDiscord(t, a, func(d Discord) bool { return d.Status == "ready" })
-	if d.Via != "bot" || d.User != "Alice" || d.ChannelID != "c1" || d.Channel != "gaming" || d.Guild != "Game Night" {
+	if d.User != "Alice" || d.ChannelID != "c1" || d.Channel != "gaming" || d.Guild != "Game Night" {
 		t.Fatalf("followed state %+v", d)
 	}
 	if !discordLinked() {
@@ -298,11 +298,19 @@ func TestDiscordFollowLinkURLConsentAndPersistence(t *testing.T) {
 
 			// Click 2 -> server sends a good LinkURL, then a duplicate good LinkURL on the same click.
 			m, err = recv()
-			if err != nil || m.T != proto.TDiscordLink {
+			if err != nil || m.T != proto.TDiscordLink || m.Port != 4242 || m.CodeChallenge == "" {
 				return
 			}
+			challenge := m.CodeChallenge
 			send(proto.DiscordMsg{T: proto.TDiscordState, LinkURL: goodURL})
 			send(proto.DiscordMsg{T: proto.TDiscordState, LinkURL: "https://discord.com/oauth2/authorize?state=dup-same-click"})
+
+			// The browser comes back to the app, which brings the code and
+			// the verifier behind the challenge.
+			m, err = recv()
+			if err != nil || m.T != proto.TDiscordLinkCode || m.State != "ok1" || m.Code != "c0de" || proto.DiscordChallenge(m.Verifier) != challenge {
+				return
+			}
 
 			// Wait for the test to trigger OAuth completion.
 			push := make(chan proto.DiscordMsg, 2)
@@ -328,6 +336,7 @@ func TestDiscordFollowLinkURLConsentAndPersistence(t *testing.T) {
 
 	wsURL := "ws" + strings.TrimPrefix(fake.URL, "http") + "/ws"
 	a := New(session.Config{Server: wsURL, Name: "bob", Identity: key, View: media.ViewCount, Log: log}, "none")
+	a.SetUIPort(4242)
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	go a.RunDiscord(ctx1)
 
@@ -363,6 +372,18 @@ func TestDiscordFollowLinkURLConsentAndPersistence(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("good LinkURL was not opened")
 	}
+	// A browser coming back with a state this app didn't start does nothing.
+	if _, ok := a.DiscordDone(context.Background(), "someone-elses", "c0de"); ok {
+		t.Fatal("unknown state accepted")
+	}
+	done := make(chan string, 1)
+	go func() {
+		msg, ok := a.DiscordDone(context.Background(), "ok1", "c0de")
+		if !ok {
+			msg = "refused: " + msg
+		}
+		done <- msg
+	}()
 	var push1 chan proto.DiscordMsg
 	select {
 	case push1 = <-linkDone:
@@ -379,6 +400,17 @@ func TestDiscordFollowLinkURLConsentAndPersistence(t *testing.T) {
 	waitDiscord(t, a, func(d Discord) bool { return d.Status == "ready" && d.User == "Bob" })
 	if !discordLinked() {
 		t.Fatal("discordLinked flag should be true after Linked")
+	}
+	select {
+	case msg := <-done:
+		if !strings.Contains(msg, "Bob") || strings.HasPrefix(msg, "refused") { // in whatever language a test left on
+			t.Fatalf("browser tab: %q", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("DiscordDone didn't return")
+	}
+	if _, ok := a.DiscordDone(context.Background(), "ok1", "c0de"); ok {
+		t.Fatal("state used twice")
 	}
 	cancel1()
 	close(push1)

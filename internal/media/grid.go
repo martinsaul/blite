@@ -44,6 +44,11 @@ type Tile struct {
 	// Stopped: they stopped sharing. The tile says so on black instead of
 	// their last frame (Channel unused) and has no controls.
 	Stopped bool
+	// Via names the relay the video comes through ("" none); the tile
+	// says so, and whether it re-encodes it and checks out (ViaText).
+	Via          string
+	ViaReencoded bool
+	ViaCheck     string
 }
 
 // Control is a button or slider on a tile.
@@ -938,15 +943,20 @@ func (g *Grid) pushLabelLocked(i int) {
 	l.src.Push(img.Pix)
 }
 
-// tileText is the tile's label: their name and whether playback is muted.
+// tileText is the tile's label: their name, whether playback is muted, and
+// the relay the video comes through.
 func tileText(t Tile) string {
-	switch {
-	case t.Stopped:
+	if t.Stopped {
 		return i18n.L("{{.Name}} stopped sharing", i18n.D{"Name": t.Label})
-	case t.Muted && !t.Self:
-		return t.Label + "  " + i18n.L("(muted)")
 	}
-	return t.Label
+	text := t.Label
+	if t.Muted && !t.Self {
+		text += "  " + i18n.L("(muted)")
+	}
+	if via := ViaText(t.Via, t.ViaReencoded, t.ViaCheck); via != "" {
+		text += "  ·  " + via
+	}
+	return text
 }
 
 // Tiles is what the grid shows.
@@ -1028,4 +1038,39 @@ func (g *Grid) free() {
 		g.out.Free()
 		g.out = nil
 	}
+}
+
+// SetVia updates what tile id says about the relay its video comes
+// through.
+func (g *Grid) SetVia(id, relay string, reencoded bool, check string) {
+	g.ctl.Lock()
+	defer g.ctl.Unlock()
+	if g.ctl.done {
+		return
+	}
+	for i, t := range g.ctl.tiles {
+		if t.ID == id && (t.Via != relay || t.ViaReencoded != reencoded || t.ViaCheck != check) {
+			g.ctl.tiles[i].Via, g.ctl.tiles[i].ViaReencoded, g.ctl.tiles[i].ViaCheck = relay, reencoded, check
+			g.pushLabelLocked(i)
+		}
+	}
+}
+
+// ViaText is what a tile (and the people list) says about the relay a
+// stream comes through: "" for none.
+func ViaText(relay string, reencoded bool, check string) string {
+	d := i18n.D{"Relay": relay}
+	switch {
+	case relay == "":
+		return ""
+	case check == "altering":
+		return i18n.L("{{.Relay}} may be altering this video", d)
+	case reencoded && check != "ok":
+		return i18n.L("reduced by {{.Relay}}, unverified", d)
+	case reencoded:
+		return i18n.L("reduced by {{.Relay}}", d)
+	case check != "ok":
+		return i18n.L("via {{.Relay}}, unverified", d)
+	}
+	return i18n.L("via {{.Relay}}", d)
 }

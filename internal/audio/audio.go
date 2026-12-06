@@ -17,6 +17,19 @@ import (
 	"time"
 )
 
+// maxSessionSources caps how many per-app captures whole-system sharing
+// mixes on Windows, one per audio session.
+const maxSessionSources = 32
+
+// capSessions keeps the first maxSessionSources of pids; capped says some
+// were left out.
+func capSessions(pids []int) (kept []int, capped bool) {
+	if len(pids) <= maxSessionSources {
+		return pids, false
+	}
+	return pids[:maxSessionSources], true
+}
+
 // App is a program currently playing audio.
 type App struct {
 	Key  string `json:"key"`  // stable across stream restarts: name + pid

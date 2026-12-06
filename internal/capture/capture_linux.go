@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jezek/xgb"
 	"github.com/jezek/xgb/randr"
@@ -154,12 +156,35 @@ func shellClass(s string) bool {
 
 func windowTitle(c *xgb.Conn, w xproto.Window) string {
 	if r := prop(c, w, "_NET_WM_NAME", xproto.GetPropertyTypeAny); r != nil && len(r.Value) > 0 {
-		return strings.TrimSpace(string(r.Value))
+		return cleanTitle(string(r.Value))
 	}
 	if r := prop(c, w, "WM_NAME", xproto.GetPropertyTypeAny); r != nil {
-		return strings.TrimSpace(string(r.Value))
+		return cleanTitle(string(r.Value))
 	}
 	return ""
+}
+
+// maxTitle caps a window title, in bytes.
+const maxTitle = 512
+
+// cleanTitle makes a title any window may set safe to show and send: valid
+// UTF-8 without control characters (C0, DEL, C1), at most maxTitle bytes.
+func cleanTitle(s string) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	if len(s) > maxTitle {
+		n := maxTitle
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n]
+	}
+	return strings.TrimSpace(s)
 }
 
 // windowClass is the class half of WM_CLASS ("Firefox"), else its instance.

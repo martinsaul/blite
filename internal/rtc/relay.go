@@ -36,6 +36,7 @@ package rtc
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -480,15 +481,24 @@ func (m *Mesh) childLocked(id string) bool {
 
 // directLocked reports whether the plan wants our own PC to id: always in a
 // mesh; as relay, to our children and the other relays; else only to our
-// relay (m.mu held).
+// relay; and a direct link the plan adds (a member that avoids every relay,
+// to a sharer) (m.mu held).
 func (m *Mesh) directLocked(id string) bool {
 	switch {
 	case len(m.plan.Relays) == 0:
+		return true
+	case m.linkedLocked(m.me(), id):
 		return true
 	case m.amRelayLocked():
 		return m.isRelayLocked(id) || m.homeLocked(id) == m.me()
 	}
 	return id == m.homeLocked(m.me())
+}
+
+// linkedLocked reports whether the plan adds a direct link between a and b
+// (Plan.Direct) (m.mu held).
+func (m *Mesh) linkedLocked(a, b string) bool {
+	return slices.Contains(m.plan.Direct[a], b) || slices.Contains(m.plan.Direct[b], a)
 }
 
 func (m *Mesh) direct(id string) bool {
@@ -508,9 +518,10 @@ func (m *Mesh) servesLocked(id string) bool { return m.childLocked(id) || m.serv
 // targetLocked reports whether we forward origin o's media, which arrives
 // from `from` (o itself or its relay), to peer r: to the members we serve
 // (children, and former children until they move), and over trunks only
-// what our own children send (m.mu held).
+// what our own children send; never what a member takes from the origin
+// over a direct link (m.mu held).
 func (m *Mesh) targetLocked(r *remote, o, from string) bool {
-	if r.id == o || r.id == from {
+	if r.id == o || r.id == from || m.linkedLocked(r.id, o) {
 		return false
 	}
 	if m.isRelayLocked(r.id) {
@@ -580,7 +591,8 @@ func (m *Mesh) setPlan(p proto.Plan) {
 	}
 	wasRelay := m.amRelayLocked()
 	oldRelays := slices.Clone(m.plan.Relays)
-	same := slices.Equal(p.Relays, m.plan.Relays) && homesEqual(p.Home, m.plan.Home)
+	same := slices.Equal(p.Relays, m.plan.Relays) && homesEqual(p.Home, m.plan.Home) &&
+		maps.EqualFunc(p.Direct, m.plan.Direct, slices.Equal)
 	var was []string // our children so far
 	for id := range m.members {
 		if m.childLocked(id) {
@@ -849,7 +861,7 @@ func (m *Mesh) slotKeysLocked(r *remote) []string {
 		return nil
 	}
 	for id := range m.members {
-		if id != r.id {
+		if id != r.id && !m.linkedLocked(r.id, id) { // it takes those directly
 			keys = append(keys, id)
 		}
 	}
