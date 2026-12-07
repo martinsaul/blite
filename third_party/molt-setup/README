@@ -1,0 +1,13 @@
+Vendored source of molt-setup, the per-user Windows installer published as
+BellionShare-Setup.exe. It downloads the latest release of its channel,
+verifies the signed manifest and the payload hash, and installs it with the
+same swap code as updates (../molt-swap/swap). The app's settings (package,
+names, channel, update URL, trusted keys, exe names, hooks) are set with
+-ldflags at build time; see .github/workflows/release.yml.
+
+Copied from the update service's source at commit
+31d303a1484419fc7662a47a25ee59e1ce4f4c92 (2026-11-25). Changes: import paths
+(the client is ../molt-client, the stricter fork vendored in this repo) and
+comments only.
+
+Licensed under the GNU AGPL-3.0, like the rest of blite (see LICENSE).

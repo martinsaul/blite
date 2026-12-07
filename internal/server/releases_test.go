@@ -85,3 +85,80 @@ func TestDownloadVerifiesManifest(t *testing.T) {
 		t.Fatalf("after a forged manifest: offered %q, want the last verified build", loc)
 	}
 }
+
+// /download/windows sends the installer from the current build's GitHub
+// release, and the update server's installer (or the zip) for builds whose
+// release has none.
+func TestDownloadWindowsInstallerFromGitHub(t *testing.T) {
+	pub, key, _ := ed25519.GenerateKey(nil)
+	var build atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/manifest/blite/beta/windows-amd64":
+			w.Write(signedManifest(t, key, build.Load(), func(p *molt.Payload) {
+				p.Channel, p.Platform, p.URL = "beta", "windows-amd64", "https://updates.example/blite.zip"
+			}))
+		case "/v1/manifest/blite-setup/stable/windows-amd64":
+			w.Write(signedManifest(t, key, 7, func(p *molt.Payload) {
+				p.Package, p.Platform, p.URL = "blite-setup", "windows-amd64", "https://updates.example/setup.exe"
+			}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+	var heads atomic.Int32
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		heads.Add(1)
+		switch r.URL.Path {
+		case "/b2240/BellionShare-Setup.exe", "/b2251-stable/BellionShare-Setup.exe":
+			http.Redirect(w, r, "https://objects.example/setup", http.StatusFound)
+		case "/b2260/BellionShare-Setup.exe":
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gh.Close()
+	defer func(old string) { githubReleases = old }(githubReleases)
+	githubReleases = gh.URL
+
+	s := New(Config{UpdateURL: up.URL, UpdateChannel: "beta", UpdateKeys: []ed25519.PublicKey{pub},
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	location := func(b int64) string {
+		build.Store(b)
+		s.releases.mu.Lock()
+		s.releases.at = time.Time{}
+		s.releases.mu.Unlock()
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest("GET", "/download/windows", nil))
+		if w.Code != http.StatusFound {
+			t.Fatalf("build %d: /download/windows: %d", b, w.Code)
+		}
+		return w.Header().Get("Location")
+	}
+	for _, c := range []struct {
+		build int64
+		want  string
+	}{
+		{2240, gh.URL + "/b2240/BellionShare-Setup.exe"},
+		{2251, gh.URL + "/b2251-stable/BellionShare-Setup.exe"},
+		{2230, "https://updates.example/setup.exe"}, // released before the installer moved
+		{2260, "https://updates.example/setup.exe"}, // GitHub can't say right now
+	} {
+		if got := location(c.build); got != c.want {
+			t.Errorf("build %d: /download/windows -> %q, want %q", c.build, got, c.want)
+		}
+	}
+	// A known answer isn't asked again; a failed check is.
+	n := heads.Load()
+	location(2260)
+	if heads.Load() != n+1 {
+		t.Errorf("a failed check was not retried")
+	}
+	location(2240)
+	location(2240)
+	if heads.Load() != n+2 {
+		t.Errorf("the installer check for one build ran %d times, want once", heads.Load()-n-1)
+	}
+}

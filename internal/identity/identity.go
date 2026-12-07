@@ -36,7 +36,28 @@ func (k Key) Public() string {
 	return base64.StdEncoding.EncodeToString(k.Private.Public().(ed25519.PublicKey))
 }
 
+// storeDir, when set, replaces the user's config dir (SetDir).
+var storeDir struct {
+	sync.Mutex
+	d string
+}
+
+// SetDir keeps the identity key, known peers and display name in d instead
+// of the user's config dir: on Android os.UserConfigDir fails, and the app
+// passes its private files dir. Call before LoadOrCreate.
+func SetDir(d string) {
+	storeDir.Lock()
+	storeDir.d = d
+	storeDir.Unlock()
+}
+
 func dir() (string, error) {
+	storeDir.Lock()
+	sd := storeDir.d
+	storeDir.Unlock()
+	if sd != "" {
+		return sd, nil
+	}
 	d, err := os.UserConfigDir()
 	if err != nil {
 		return "", err

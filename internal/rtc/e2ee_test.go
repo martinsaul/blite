@@ -517,4 +517,16 @@ func TestE2EEMisattributionAndReplay(t *testing.T) {
 	if alice.relayTranscodes(bobID, carolID) {
 		t.Fatal("carol kept transcode authorization after dropping rendition")
 	}
+
+	// A view cap asks carol for a rendition of bob; lifting it asks for the
+	// original again, so carol's re-encoded copies are no longer bob's.
+	alice.SetViewMaxHeight(720)
+	alice.gotResizeReply(carolID, resizeReplyMsg{Origin: bobID, OK: true, Height: 720})
+	if !alice.relayTranscodes(bobID, carolID) {
+		t.Fatal("carol not authorized to transcode bob for a view cap")
+	}
+	alice.SetViewMaxHeight(0)
+	if alice.relayTranscodes(bobID, carolID) {
+		t.Fatal("carol kept transcode authorization after the view cap was lifted")
+	}
 }

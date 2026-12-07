@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Bellion Share</string>
+
+    <!-- The QR scanner. -->
+    <string name="scan_qr">Scan a QR code</string>
+    <string name="scan_title">Scan a share link\'s QR code</string>
+    <string name="scan_hint">Point the camera at the QR code of a Bellion Share link.</string>
+    <string name="scan_not_bellion">That QR code isn\'t a Bellion link</string>
+    <string name="scan_cancel">Cancel</string>
+    <string name="scan_camera_failed">Couldn\'t open the camera.</string>
+    <string name="scan_no_camera">This device has no camera to scan with.</string>
+    <string name="scan_permission_denied">Scanning a QR code needs the camera. Tap the scan button to allow it.</string>
+    <string name="scan_permission_blocked">Camera access is off for Bellion Share. Allow it in the app\'s settings to scan QR codes.</string>
+
+    <!-- The update banner on Home (builds from bellion.app, not Play). -->
+    <string name="update_available">Bellion Share %1$s (vc%2$d) is available</string>
+    <string name="update_download">Download</string>
+    <string name="update_dismiss">Dismiss</string>
+</resources>

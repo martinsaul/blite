@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -23,11 +24,18 @@ const (
 
 // Recorder appends records to metrics files in dir. A nil *Recorder takes
 // records and does nothing.
-type Recorder struct {
-	dir string
+type Recorder = RecorderOf[Record]
+
+// RecorderOf records another record type T (a struct of fixed-size fields
+// with m tags) into its own files, metrics-<kind>-<time>-<pid>.bin. The
+// header names T's fields, so Decode and blite-diag -metrics read them too.
+type RecorderOf[T any] struct {
+	dir  string
+	kind string // "" for Record
+	lay  layout
 
 	mu      sync.Mutex // pending, closed
-	pending []Record
+	pending []T
 	closed  bool
 
 	file sync.Mutex // f, size; held while writing
@@ -39,14 +47,20 @@ type Recorder struct {
 }
 
 // NewRecorder starts a Recorder writing to dir.
-func NewRecorder(dir string) *Recorder {
-	r := &Recorder{dir: dir, stop: make(chan struct{}), done: make(chan struct{})}
+func NewRecorder(dir string) *Recorder { return newRecorder[Record](dir, "") }
+
+// NewRecorderOf starts a recorder of T writing to dir, in files named after
+// kind (lowercase letters).
+func NewRecorderOf[T any](dir, kind string) *RecorderOf[T] { return newRecorder[T](dir, kind) }
+
+func newRecorder[T any](dir, kind string) *RecorderOf[T] {
+	r := &RecorderOf[T]{dir: dir, kind: kind, lay: layoutOf(reflect.TypeFor[T]()), stop: make(chan struct{}), done: make(chan struct{})}
 	go r.run()
 	return r
 }
 
 // Add keeps rec for the next write. It doesn't block on the disk.
-func (r *Recorder) Add(rec Record) {
+func (r *RecorderOf[T]) Add(rec T) {
 	if r == nil {
 		return
 	}
@@ -61,7 +75,7 @@ func (r *Recorder) Add(rec Record) {
 }
 
 // Flush appends the pending records to the file now.
-func (r *Recorder) Flush() error {
+func (r *RecorderOf[T]) Flush() error {
 	if r == nil {
 		return nil
 	}
@@ -87,7 +101,7 @@ func (r *Recorder) Flush() error {
 }
 
 // Close writes what is pending and stops; later records are dropped.
-func (r *Recorder) Close() error {
+func (r *RecorderOf[T]) Close() error {
 	if r == nil {
 		return nil
 	}
@@ -111,7 +125,7 @@ func (r *Recorder) Close() error {
 }
 
 // Path is the file being written ("" before the first write).
-func (r *Recorder) Path() string {
+func (r *RecorderOf[T]) Path() string {
 	if r == nil {
 		return ""
 	}
@@ -123,7 +137,7 @@ func (r *Recorder) Path() string {
 	return r.f.Name()
 }
 
-func (r *Recorder) run() {
+func (r *RecorderOf[T]) run() {
 	defer close(r.done)
 	t := time.NewTicker(WriteEvery)
 	defer t.Stop()
@@ -139,8 +153,8 @@ func (r *Recorder) run() {
 
 // write appends recs, starting a file when there is none or it is full;
 // r.file is held.
-func (r *Recorder) write(recs []Record) error {
-	b := Encode(recs)
+func (r *RecorderOf[T]) write(recs []T) error {
+	b := encode(recs, r.lay.size)
 	if r.f != nil && r.size+int64(len(b)) > FileMax {
 		r.f.Close()
 		r.f = nil
@@ -149,16 +163,20 @@ func (r *Recorder) write(recs []Record) error {
 		if err := os.MkdirAll(r.dir, 0o700); err != nil {
 			return err
 		}
-		name := fmt.Sprintf("metrics-%s-%d.bin", time.Now().Format("20060102-150405"), os.Getpid())
+		kind := ""
+		if r.kind != "" {
+			kind = r.kind + "-"
+		}
+		name := fmt.Sprintf("metrics-%s%s-%d.bin", kind, time.Now().Format("20060102-150405"), os.Getpid())
 		f, err := os.OpenFile(filepath.Join(r.dir, name), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 		if err != nil {
 			return err
 		}
-		if _, err := f.Write(header); err != nil {
+		if _, err := f.Write(r.lay.header); err != nil {
 			f.Close()
 			return err
 		}
-		r.f, r.size = f, int64(len(header))
+		r.f, r.size = f, int64(len(r.lay.header))
 		Prune(r.dir, time.Now())
 	}
 	n, err := r.f.Write(b)
@@ -195,7 +213,7 @@ func Prune(dir string, now time.Time) {
 		}
 		keep = append(keep, e.Name())
 	}
-	sort.Strings(keep) // by time in the name
+	sortByTime(keep)
 	for _, n := range keep[:max(0, len(keep)-keepFiles)] {
 		os.Remove(filepath.Join(dir, n))
 	}
@@ -210,6 +228,21 @@ func Newest(dir string, n int) []string {
 			names = append(names, e.Name())
 		}
 	}
-	sort.Strings(names)
+	sortByTime(names)
 	return names[max(0, len(names)-n):]
+}
+
+// sortByTime sorts metrics file names by the time in them, whatever their
+// kind.
+func sortByTime(names []string) {
+	key := func(n string) string {
+		n = strings.TrimPrefix(n, "metrics-")
+		if n != "" && (n[0] < '0' || n[0] > '9') {
+			if _, rest, ok := strings.Cut(n, "-"); ok {
+				n = rest
+			}
+		}
+		return n
+	}
+	sort.SliceStable(names, func(i, j int) bool { return key(names[i]) < key(names[j]) })
 }

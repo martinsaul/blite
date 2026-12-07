@@ -153,9 +153,11 @@ The full guide, with upload sizing, a systemd unit and troubleshooting:
   uploaded; no full memory, at most two, for up to 14 days).
 - Release binaries are built on GitHub Actions
   ([`.github/workflows/release.yml`](.github/workflows/release.yml)) with build
-  provenance attestations. Verify any release file with
-  `gh attestation verify <file> --repo martinsaul/blite`; the `.deb` also has
-  a detached GPG signature (`.deb.asc`) signed with the key in
+  provenance attestations. That includes the update helper `molt-swap` (it
+  applies updates) and the Windows installer `BellionShare-Setup.exe`, both
+  built from their source in [`third_party/`](third_party). Verify any release
+  file with `gh attestation verify <file> --repo martinsaul/blite`; the `.deb`
+  also has a detached GPG signature (`.deb.asc`) signed with the key in
   [`release/bellion-deb-signing.asc`](release/bellion-deb-signing.asc).
 
 **Platforms:** Windows 10 and 11 (64-bit), and Linux on X11 (Ubuntu 24.04,
@@ -193,8 +195,12 @@ Details: [Getting started](https://bellion.app/docs/getting-started),
 - `cmd/blite-signal`: the signaling server and website (Go, no cgo).
 - `cmd/blite-guard`: the Windows crash guard.
 - `cmd/blite-uidemo`: the app window with made-up people, for screenshots.
+- `mobile/blitecore` and `android/`: the Android app (watch only): the Go
+  core bound with gomobile, and the Kotlin app around it.
 - `docs/PROTOCOL.md`: the signaling wire protocol.
 - `docs/SELF_HOSTING.md`: running your own server (TURN, hosted relay, client builds).
+- `third_party/`: the update client, the update helper (`molt-swap`) and the
+  Windows installer (`molt-setup`).
 
 ## Building from source
 
@@ -224,11 +230,16 @@ Release packages:
   (`Dockerfile.client-ubuntu2404`).
 - `scripts/build-windows.sh`: the Windows zip, cross-built with MinGW against
   the GStreamer MSVC SDK (see the script's header for setup).
+- `scripts/build-helpers.sh`: the update helper (Windows and Linux) and
+  `BellionShare-Setup.exe`, with the settings from `BLITE_BUILD_ENV`.
 - `docker build -f Dockerfile.signal -t blite-signal .`: the server image.
 - `Dockerfile.host`: the hosted relay image.
 
 `scripts/version.sh` explains the build-time settings (default server,
 update server and signing keys).
+
+Android: `android/build-core.sh` builds the Go core, then `./gradlew
+assembleDebug` in `android/`; see [docs/ANDROID.md](docs/ANDROID.md).
 
 ## Self-hosting
 

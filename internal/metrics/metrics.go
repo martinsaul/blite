@@ -98,23 +98,39 @@ type Field struct {
 	Signed bool
 }
 
-var (
-	fields     []Field
-	recordSize int
-	header     []byte
-)
+// layout is a record type's columns, size and file header, from its
+// struct fields and their m tags.
+type layout struct {
+	fields []Field
+	size   int
+	header []byte
+}
 
-func init() {
-	t := reflect.TypeFor[Record]()
+// An array field is one column per element, named with its index
+// (rxFps0, rxFps1, ...).
+func layoutOf(t reflect.Type) layout {
+	var l layout
 	for i := range t.NumField() {
 		f := t.Field(i)
-		fields = append(fields, Field{Name: f.Tag.Get("m"), Size: int(f.Type.Size()), Signed: f.Type.Kind() >= reflect.Int && f.Type.Kind() <= reflect.Int64})
-		recordSize += int(f.Type.Size())
+		ft, n := f.Type, 0
+		if ft.Kind() == reflect.Array {
+			ft, n = ft.Elem(), ft.Len()
+		}
+		col := Field{Name: f.Tag.Get("m"), Size: int(ft.Size()), Signed: ft.Kind() >= reflect.Int && ft.Kind() <= reflect.Int64}
+		if n == 0 {
+			l.fields = append(l.fields, col)
+		}
+		for j := range n {
+			c := col
+			c.Name = fmt.Sprintf("%s%d", col.Name, j)
+			l.fields = append(l.fields, c)
+		}
+		l.size += int(f.Type.Size())
 	}
 	var b bytes.Buffer
 	b.WriteString(Magic)
-	binary.Write(&b, binary.LittleEndian, [3]uint16{Version, uint16(recordSize), uint16(len(fields))})
-	for _, f := range fields {
+	binary.Write(&b, binary.LittleEndian, [3]uint16{Version, uint16(l.size), uint16(len(l.fields))})
+	for _, f := range l.fields {
 		k := byte(f.Size)
 		if f.Signed {
 			k |= 0x80
@@ -122,28 +138,28 @@ func init() {
 		b.Write([]byte{k, byte(len(f.Name))})
 		b.WriteString(f.Name)
 	}
-	header = b.Bytes()
+	l.header = b.Bytes()
+	return l
 }
+
+var recordLayout = layoutOf(reflect.TypeFor[Record]())
 
 // Fields is this version's field list.
-func Fields() []Field { return append([]Field(nil), fields...) }
+func Fields() []Field { return append([]Field(nil), recordLayout.fields...) }
 
 // RecordSize is the bytes per record.
-func RecordSize() int { return recordSize }
+func RecordSize() int { return recordLayout.size }
 
 // Header is what a file starts with.
-func Header() []byte { return append([]byte(nil), header...) }
-
-func (r *Record) encode(b []byte) []byte {
-	b, _ = binary.Append(b, binary.LittleEndian, r)
-	return b
-}
+func Header() []byte { return append([]byte(nil), recordLayout.header...) }
 
 // Encode is the records as they follow the header in a file.
-func Encode(rs []Record) []byte {
-	b := make([]byte, 0, len(rs)*recordSize)
+func Encode(rs []Record) []byte { return encode(rs, recordLayout.size) }
+
+func encode[T any](rs []T, size int) []byte {
+	b := make([]byte, 0, len(rs)*size)
 	for i := range rs {
-		b = rs[i].encode(b)
+		b, _ = binary.Append(b, binary.LittleEndian, &rs[i])
 	}
 	return b
 }

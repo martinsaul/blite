@@ -162,3 +162,9 @@ Self-update is off unless the build is given an update server and release
 signing keys (`BLITE_UPDATE_URL`, `BLITE_UPDATE_KEYS`; see
 `scripts/version.sh`). The updater speaks the Molt protocol
 (`third_party/molt-client`).
+Updates are applied by a small helper, `molt-swap` (`third_party/molt-swap`),
+which the app fetches from the update server; `scripts/build-helpers.sh`
+builds it together with the Windows installer (`third_party/molt-setup`,
+given your update server and keys through `BLITE_BUILD_ENV`). The official
+release workflow builds and attests both, so they can be checked with
+`gh attestation verify <file> --repo martinsaul/blite`.

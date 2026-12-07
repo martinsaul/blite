@@ -7,8 +7,11 @@
 #
 # Jobs:
 #   build    no credentials. Reproducible: pinned toolchain and inputs,
-#            SOURCE_DATE_EPOCH = commit date. Attests the unsigned files.
-#   sign     environment "release" (approval). Signs the exes, verifies the
+#            SOURCE_DATE_EPOCH = commit date. Also builds the update helper
+#            (molt-swap) and the Windows installer (BellionShare-Setup.exe)
+#            from third_party/. Attests the unsigned files.
+#   sign     environment "release" (approval). Signs the exes (the zip's, the
+#            Windows helper and the installer), verifies the
 #            signatures against the pinned Microsoft root, signs the .deb
 #            (detached GPG, key in the environment secret DEB_SIGNING_KEY),
 #            attests the results.
@@ -93,6 +96,8 @@ jobs:
         run: scripts/build-windows.sh dist/windows
       - name: Build Linux
         run: scripts/build-deb.sh dist/linux
+      - name: Build the update helper and the Windows installer
+        run: scripts/build-helpers.sh dist/helpers
       - name: Collect
         run: |
           set -euo pipefail
@@ -101,12 +106,17 @@ jobs:
           cp dist/windows/blite-windows.zip "out/blite-windows_${v}-${b}-unsigned.zip"
           cp dist/linux/blite_${v}-${b}_amd64.deb out/
           cp dist/linux/blite-linux-home_${v}-${b}.zip out/
+          cp "dist/helpers/molt-swap_${v}-${b}_linux-amd64" out/
+          cp "dist/helpers/molt-swap_${v}-${b}_windows-amd64.exe" "out/molt-swap_${v}-${b}_windows-amd64-unsigned.exe"
+          cp dist/helpers/BellionShare-Setup.exe out/BellionShare-Setup-unsigned.exe
           (cd out && sha256sum * | tee SHA256SUMS.unsigned)
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             out/*.zip
             out/*.deb
+            out/*.exe
+            out/molt-swap_*_linux-amd64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned
@@ -151,6 +161,9 @@ jobs:
             --query accessToken -o tsv > "$tok")
           scripts/sign-zip.sh "$tok" "out/blite-windows_${V}-${B}-unsigned.zip"
           mv "out/blite-windows_${V}-${B}-unsigned-signed.zip" "out/blite-windows_${V}-${B}.zip"
+          cp "out/molt-swap_${V}-${B}_windows-amd64-unsigned.exe" "out/molt-swap_${V}-${B}_windows-amd64.exe"
+          cp out/BellionShare-Setup-unsigned.exe out/BellionShare-Setup.exe
+          scripts/sign-windows.sh "$tok" "out/molt-swap_${V}-${B}_windows-amd64.exe" out/BellionShare-Setup.exe
       - name: Azure logout
         if: always()
         run: az logout || true
@@ -170,8 +183,9 @@ jobs:
             grep -q 'CN=Martin Saul' "$RUNNER_TEMP/v.txt"
             echo "verified: ${exe#$RUNNER_TEMP/check/}"
             n=$((n + 1))
-          done < <(find "$RUNNER_TEMP/check" -iname '*.exe' -print0)
-          [ "$n" -ge 2 ]
+          done < <(find "$RUNNER_TEMP/check" -iname '*.exe' -print0
+                   printf '%s\0' "out/molt-swap_${V}-${B}_windows-amd64.exe" out/BellionShare-Setup.exe)
+          [ "$n" -ge 4 ]
       - name: Sign the .deb (detached GPG signature)
         env:
           DEB_SIGNING_KEY: ${{ secrets.DEB_SIGNING_KEY }}
@@ -197,12 +211,16 @@ jobs:
           subject-path: |
             out/blite-windows_${{ env.V }}-${{ env.B }}.zip
             out/blite_${{ env.V }}-${{ env.B }}_amd64.deb.asc
+            out/molt-swap_${{ env.V }}-${{ env.B }}_windows-amd64.exe
+            out/BellionShare-Setup.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed
           path: |
             out/blite-windows_${{ env.V }}-${{ env.B }}.zip
             out/blite_${{ env.V }}-${{ env.B }}_amd64.deb.asc
+            out/molt-swap_${{ env.V }}-${{ env.B }}_windows-amd64.exe
+            out/BellionShare-Setup.exe
           if-no-files-found: error
 
   publish:

@@ -184,6 +184,9 @@ type audioRx struct {
 	started bool
 	seq     uint16
 	ts      uint32
+	// Frames missing in gaps: not filled, and filled from RED (counts for
+	// the caller to take).
+	lost, filled int64
 }
 
 func (x *audioRx) reset() { x.started = false }
@@ -210,6 +213,8 @@ func (x *audioRx) push(p *rtp.Packet) []aframe {
 				out = append(out, b)
 			}
 		}
+		x.filled += int64(len(out))
+		x.lost += int64(d-1) - int64(len(out))
 	}
 	x.started, x.seq, x.ts = true, cur.seq, cur.ts
 	return append(out, cur)

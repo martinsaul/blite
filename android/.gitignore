@@ -1,0 +1,13 @@
+.gradle/
+local.properties
+/app/libs/
+# build output
+build/
+.cxx/
+*.apk
+*.aab
+# signing material and per-developer service config: never committed
+keystore.properties
+signing.properties
+google-services.json
+gradle/wrapper/gradle-wrapper.jar

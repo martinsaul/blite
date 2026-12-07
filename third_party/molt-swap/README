@@ -1,0 +1,13 @@
+Vendored source of molt-swap, the helper that applies an update: it waits for
+the app to exit, swaps the install, relaunches it and rolls back if the new
+build never reports healthy (see molt-client/apply.go for how the app starts it).
+
+  .        the molt-swap command
+  swap/    the install/swap/rollback package (also used by ../molt-setup)
+
+Copied from the update service's source at commit
+31d303a1484419fc7662a47a25ee59e1ce4f4c92 (2026-11-25). Changes: import paths
+(the client is ../molt-client) and comments only. The release workflow builds
+it from this directory for windows-amd64 and linux-amd64.
+
+Licensed under the GNU AGPL-3.0, like the rest of blite (see LICENSE).

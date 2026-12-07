@@ -359,3 +359,30 @@ func TestLayerPolicyFPSSteps(t *testing.T) {
 		t.Fatalf("no steps: level %d, want LOW", got)
 	}
 }
+
+func TestViewCap(t *testing.T) {
+	for _, c := range []struct{ view, limit, rend int }{
+		{0, 0, 0},
+		{1080, 1080, 1080},
+		{1008, 1080, 1080}, // a Pixel 9 Pro XL at FHD+: 1080p, not 720p
+		{972, 1080, 1080},  // exactly 90%
+		{971, 971, 720},
+		{900, 900, 720},
+		{720, 720, 720},
+		{648, 720, 720},
+		{600, 600, 540},
+		{486, 540, 540},
+		{400, 400, 0}, // below every rendition above the floor
+		{1440, 1440, 1080},
+	} {
+		limit, rule := ViewCap(c.view)
+		if limit != c.limit || rule == "" {
+			t.Errorf("ViewCap(%d) = %d (%s), want %d", c.view, limit, rule, c.limit)
+		}
+		if c.view > 0 {
+			if got := rendFor(1440, limit); got != c.rend {
+				t.Errorf("view %d: rendition %d of a 1440p share, want %d", c.view, got, c.rend)
+			}
+		}
+	}
+}

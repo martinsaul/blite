@@ -256,6 +256,7 @@ type origin struct {
 	lastAt time.Time // last packet of any kind
 	pliAt  [2]time.Time
 	heard  sendingMsg
+	rx     rxCounters // what reached us (rxstats.go)
 }
 
 // originLocked is id's origin, created on first use (m.mu held).

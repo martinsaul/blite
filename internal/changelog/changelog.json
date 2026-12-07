@@ -1,5 +1,13 @@
 [
  {
+  "build": 2290,
+  "date": "2026-12-07",
+  "changes": [
+   "The update helper and the Windows installer are now built from their published source in the public release workflow, signed, and verifiable with GitHub's build attestations. The Windows download now comes from the release itself.",
+   "The Android app's source is now published with the rest of the project."
+  ]
+ },
+ {
   "build": 2280,
   "date": "2026-12-06",
   "changes": [

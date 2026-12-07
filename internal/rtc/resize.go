@@ -153,8 +153,9 @@ type renditions struct {
 	trMu  sync.Mutex
 	trans map[string]*originTrans // relay: per origin
 
-	viewMu sync.Mutex
-	view   map[string]*viewState // viewer: per origin
+	viewMu  sync.Mutex
+	view    map[string]*viewState // viewer: per origin
+	viewMax int                   // viewer: tallest video we take (SetViewMaxHeight), 0 = any
 
 	txMu        sync.Mutex
 	txKbps      atomic.Int32
@@ -185,6 +186,7 @@ type viewState struct {
 	congested         bool
 	lowSince, askedAt time.Time
 	granted           int    // height granted, 0 none
+	capped            int    // the viewMax we asked a capped rendition for, 0 none
 	askedFrom         string // relay we asked to transcode this origin (pending reply)
 	transcoder        string // relay granted to transcode this origin
 }
@@ -853,6 +855,9 @@ func (m *Mesh) gotSending(from string, q sendingMsg) {
 		vs.askedFrom = ""
 		vs.transcoder = ""
 	}
+	if vs.from != from || vs.top != q.Top { // a new provider or size: ask for the cap again
+		vs.capped = 0
+	}
 	vs.from, vs.height, vs.top, vs.congested = from, q.Height, q.Top, q.Congested
 	if q.Congested && (q.Height == 360 || q.Height == 540 || q.Height == 720) && q.Height < q.Top {
 		if vs.lowSince.IsZero() {
@@ -860,6 +865,9 @@ func (m *Mesh) gotSending(from string, q sendingMsg) {
 		}
 	} else {
 		vs.lowSince = time.Time{}
+	}
+	if changed {
+		m.applyViewMaxLocked(origin, vs, now)
 	}
 	m.rend.viewMu.Unlock()
 	if changed {
@@ -933,6 +941,56 @@ func (m *Mesh) askResizeLocked(origin string, vs *viewState, h int, capped bool,
 	m.opt.Log.Info("asking for a rendition", "origin", origin, "provider", vs.from, "maxHeight", h, "cap", capped)
 	go m.sig.Signal(vs.from, signalMsg{Resize: &q})
 	return true
+}
+
+// SetViewMaxHeight (viewer) caps the video we take from every origin at
+// a view height (0 = no cap): a phone has no use for more than its screen.
+// The cap is ViewCap's (the view's height, or the next rendition up when
+// that is close). An origin sharing taller is asked for its best rendition
+// no taller than the cap, held there (a capped resize, as for DecodeLag); a
+// provider that can't encode one keeps sending HIGH, and we ask again
+// later. It returns the cap.
+func (m *Mesh) SetViewMaxHeight(view int) int {
+	now := time.Now()
+	height, rule := ViewCap(view)
+	m.rend.viewMu.Lock()
+	defer m.rend.viewMu.Unlock()
+	if height == m.rend.viewMax {
+		return height
+	}
+	m.opt.Log.Info("view max height", "view", view, "height", height, "rule", rule, "was", m.rend.viewMax)
+	m.rend.viewMax = height
+	for origin, vs := range m.rend.view {
+		if vs.capped > 0 && (height == 0 || vs.top <= height) { // lift it
+			vs.capped, vs.granted = 0, 0
+			vs.askedFrom, vs.transcoder = "", "" // the original again, not a re-encoded copy
+			q := resizeMsg{}
+			if origin != vs.from {
+				q.Origin = origin
+			}
+			go m.sig.Signal(vs.from, signalMsg{Resize: &q})
+			continue
+		}
+		vs.capped = 0
+		m.applyViewMaxLocked(origin, vs, now)
+	}
+	return height
+}
+
+// applyViewMaxLocked asks origin's provider for a capped rendition when it
+// shares taller than viewMax and we haven't asked for this cap (viewMu
+// held).
+func (m *Mesh) applyViewMaxLocked(origin string, vs *viewState, now time.Time) {
+	limit := m.rend.viewMax
+	if limit <= 0 || vs.from == "" || vs.top <= limit || vs.capped == limit {
+		return
+	}
+	h := rendFor(vs.top, limit)
+	if h == 0 {
+		return
+	}
+	vs.capped, vs.granted = limit, 0
+	m.askResizeLocked(origin, vs, h, true, now)
 }
 
 // DecodeLag (viewer) is told that our decoder can't keep up with origin's
@@ -1048,18 +1106,27 @@ func (m *Mesh) rendTick() {
 	if !relaying { // a relay is a hub, it doesn't ask
 		m.rend.viewMu.Lock()
 		for origin, vs := range m.rend.view {
-			if vs.lowSince.IsZero() || now.Sub(vs.lowSince) < lowTrigger || vs.top <= 540 {
+			if !vs.askedAt.IsZero() && now.Sub(vs.askedAt) < askRetry {
 				continue
 			}
-			if !vs.askedAt.IsZero() && now.Sub(vs.askedAt) < askRetry {
+			if vs.capped > 0 && vs.granted == 0 { // refused: ask again
+				vs.capped = 0
+				m.applyViewMaxLocked(origin, vs, now)
+				continue
+			}
+			if vs.lowSince.IsZero() || now.Sub(vs.lowSince) < lowTrigger || vs.top <= 540 {
 				continue
 			}
 			below := vs.top
 			if vs.granted > 0 && vs.granted < below {
 				below = vs.granted // that didn't fit either: one rung lower
 			}
+			capped := m.rend.viewMax > 0 && vs.top > m.rend.viewMax
+			if capped {
+				below = min(below, m.rend.viewMax+1)
+			}
 			if h := rendForFloor(vs.top, below-1, vs.height); h > 0 {
-				m.askResizeLocked(origin, vs, h, false, now)
+				m.askResizeLocked(origin, vs, h, capped, now)
 			}
 		}
 		m.rend.viewMu.Unlock()

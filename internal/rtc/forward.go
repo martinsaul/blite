@@ -1,6 +1,7 @@
 package rtc
 
 import (
+	"fmt"
 	"sync"
 	"time"
 
@@ -90,6 +91,30 @@ func layerHeightFloor(layer, top, lowH int) int {
 		return 540
 	}
 	return 0
+}
+
+// ViewCap is the cap a viewer's view height puts on the video it takes
+// (0 = none): the view's height, which takes the tallest rendition no
+// taller, or the next rendition up when the view is at least 90% of its
+// height: a 1008 px view takes 1080p shown 7% smaller, not 720p shown 40%
+// larger. rule says which, for the log.
+func ViewCap(view int) (limit int, rule string) {
+	if view <= 0 {
+		return 0, "no cap"
+	}
+	up := 0 // the shortest rendition at least as tall as the view
+	for _, h := range rendHeights {
+		if h >= view {
+			up = h
+		}
+	}
+	switch {
+	case up == view:
+		return view, "the view is a rendition's height"
+	case up > 0 && view*10 >= up*9:
+		return up, fmt.Sprintf("the view is at least 90%% of %dp: the next rendition up", up)
+	}
+	return view, "renditions no taller than the view"
 }
 
 // rendFor is the best rendition no taller than maxHeight that a top of

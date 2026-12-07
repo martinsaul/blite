@@ -139,7 +139,7 @@ func TestLinkRoundTrip(t *testing.T) {
 // pre-marker parser logic verbatim to verify backward compatibility with older
 // clients.
 func legacyParseLink(s string) (code, pw string, err error) {
-	u, err := parseURLRedacted(strings.TrimSpace(s))
+	u, err := url.Parse(strings.TrimSpace(s))
 	if err != nil {
 		return "", "", err
 	}
@@ -165,7 +165,7 @@ func legacyParseLinkServer(s string) (server, code, pw string, err error) {
 	if err != nil {
 		return "", "", "", err
 	}
-	u, err := parseURLRedacted(strings.TrimSpace(s))
+	u, err := url.Parse(strings.TrimSpace(s))
 	if err != nil {
 		return "", "", "", err
 	}

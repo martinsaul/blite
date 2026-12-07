@@ -1117,7 +1117,19 @@ func (m *Mesh) current(r *remote) bool {
 }
 
 func (m *Mesh) restartICE(r *remote) error {
-	if r.pc.SignalingState() != webrtc.SignalingStateStable {
+	switch r.pc.SignalingState() {
+	case webrtc.SignalingStateStable:
+	case webrtc.SignalingStateHaveLocalOffer:
+		// Our last offer went unanswered (sent while signaling was down,
+		// e.g. as the network changed): send it again, with the candidates
+		// gathered since (Pion can't roll an offer back).
+		d := r.pc.LocalDescription()
+		if d == nil {
+			return errors.New("negotiation in progress")
+		}
+		m.opt.Log.Info("ICE restart: sending an unanswered offer again", "peer", r.id)
+		return m.sendSDP(r.id, *d)
+	default:
 		return errors.New("negotiation in progress")
 	}
 	o, err := r.pc.CreateOffer(&webrtc.OfferOptions{ICERestart: true})
@@ -1416,11 +1428,14 @@ func (m *Mesh) receive(r *remote, t *webrtc.TrackRemote) {
 	}
 	var sb *samplebuilder.SampleBuilder
 	var kg *keyGate
-	newDecode := func(origin string) {
+	newDecode := func(o *origin) {
 		sb = newVideoSampleBuilder(t.Codec().ClockRate)
-		kg = &keyGate{log: m.opt.Log, peer: m.name(origin), pli: func() {
+		pli := func() {
+			o.rx.plis.Add(1)
 			r.pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(t.SSRC())}})
-		}}
+		}
+		kg = &keyGate{log: m.opt.Log, peer: m.name(o.id), pli: pli}
+		o.rx.setPLI(pli)
 	}
 	var last *origin // the origin this track carried last
 	var rx audioRx   // audio: in order, gaps filled from RED
@@ -1445,7 +1460,7 @@ func (m *Mesh) receive(r *remote, t *webrtc.TrackRemote) {
 				if isSlot {
 					o.setSrc(src, r, t)
 				}
-				newDecode(oid)
+				newDecode(o)
 			}
 			last = o
 		}
@@ -1459,9 +1474,15 @@ func (m *Mesh) receive(r *remote, t *webrtc.TrackRemote) {
 				m.fanAudio(o, r.id, f)
 				if m.opt.OnAudio != nil && len(f.data) > 0 && !m.opt.Headless {
 					if d, ok := m.decAudio(oid, f.data); ok {
+						o.rx.audioFrames.Add(1)
 						m.opt.OnAudio(oid, d)
 					}
 				}
+			}
+			if rx.lost > 0 || rx.filled > 0 {
+				o.rx.audioLost.Add(rx.lost)
+				o.rx.audioFilled.Add(rx.filled)
+				rx.lost, rx.filled = 0, 0
 			}
 			continue
 		}
@@ -1474,20 +1495,32 @@ func (m *Mesh) receive(r *remote, t *webrtc.TrackRemote) {
 		if !play && tr == nil {
 			continue
 		}
+		o.rx.videoPackets.Add(1)
 		sb.Push(pkt)
 		for s := sb.Pop(); s != nil; s = sb.Pop() {
+			o.rx.videoLost.Add(int64(s.PrevDroppedPackets))
 			transcoder := ""
 			if isSlot && m.relayTranscodes(oid, r.id) {
 				transcoder = r.id
 			}
 			au, ok := m.decVideo(oid, transcoder, s.Data)
 			if !ok {
+				o.rx.undecryptable.Add(1)
 				kg.lost() // what follows references frames we couldn't decode
 				continue
 			}
-			if kg.pass(au, s.PrevDroppedPackets) {
-				m.deliver(kg, tr, play, oid, au)
+			if !kg.pass(au, s.PrevDroppedPackets) {
+				o.rx.held.Add(1)
+				continue
 			}
+			if play && m.opt.OnVideo != nil {
+				o.rx.aus.Add(1)
+				o.rx.bytes.Add(int64(len(au)))
+				if HasIDR(au) {
+					o.rx.keyframes.Add(1)
+				}
+			}
+			m.deliver(kg, tr, play, oid, au)
 		}
 	}
 }

@@ -176,6 +176,25 @@ func TestSignPurpose(t *testing.T) {
 	}
 }
 
+func TestSetDir(t *testing.T) {
+	d := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", "") // os.UserConfigDir fails, as on Android
+	SetDir(d)
+	defer SetDir("")
+	k1, err := LoadOrCreate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := LoadOrCreate()
+	if err != nil || k2.Public() != k1.Public() {
+		t.Fatalf("key not kept in SetDir dir: %v", err)
+	}
+	if err := SaveName("droid"); err != nil || LoadName() != "droid" {
+		t.Fatalf("name not kept: %v", err)
+	}
+}
+
 func TestFriendlyName(t *testing.T) {
 	seen := map[string]bool{}
 	for range 200 {

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Bellion glyph (docs/brand/bellion-icon.svg: screen, live dot,
+     stand), scaled to sit inside the adaptive icon's safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <group android:scaleX="0.78" android:scaleY="0.78" android:pivotX="512" android:pivotY="533">
+        <path
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="56"
+            android:fillColor="#00000000"
+            android:pathData="M286,282 L738,282 A44,44 0 0 1 782,326 L782,598 A44,44 0 0 1 738,642 L286,642 A44,44 0 0 1 242,598 L242,326 A44,44 0 0 1 286,282 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M512,390 A72,72 0 1 1 511.99,390 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M472,670 L552,670 L552,740 L472,740 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M398,732 L626,732 A26,26 0 0 1 652,758 A26,26 0 0 1 626,784 L398,784 A26,26 0 0 1 372,758 A26,26 0 0 1 398,732 Z" />
+    </group>
+</vector>

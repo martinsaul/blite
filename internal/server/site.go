@@ -254,11 +254,66 @@ type releases struct {
 	mu            sync.Mutex
 	at            time.Time
 	byPlatform    map[string]*release
+	// setupBuild has the installer on its GitHub release when setupOK.
+	setupBuild int
+	setupOK    bool
+}
+
+// githubReleases is where the release workflow publishes each build's files,
+// including the signed Windows installer (setupAsset).
+var githubReleases = "https://github.com/martinsaul/blite/releases/download"
+
+const setupAsset = "BellionShare-Setup.exe"
+
+// releaseTag is the tag the release workflow ran for: bN for a beta build
+// (N ends in 0), bN-stable for a stable one (N ends in 1).
+func releaseTag(build int) string {
+	if build%10 == 1 {
+		return fmt.Sprintf("b%d-stable", build)
+	}
+	return fmt.Sprintf("b%d", build)
+}
+
+// setupURL returns the GitHub URL of build's installer, or "" when its
+// release has none (builds from before the workflow made it) or GitHub
+// couldn't say. An answer is kept until the build changes.
+func (r *releases) setupURL(ctx context.Context, c *http.Client, build int) string {
+	u := fmt.Sprintf("%s/%s/%s", githubReleases, releaseTag(build), setupAsset)
+	if r.setupBuild == build {
+		if r.setupOK {
+			return u
+		}
+		return ""
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
+	if err != nil {
+		return ""
+	}
+	// GitHub answers an existing asset with a redirect to its storage.
+	hc := *c
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	res, err := hc.Do(req)
+	if err != nil {
+		r.log.Warn("download page: checking the installer on GitHub", "build", build, "err", err)
+		return ""
+	}
+	res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusOK, http.StatusFound:
+		r.setupBuild, r.setupOK = build, true
+		return u
+	case http.StatusNotFound:
+		r.setupBuild, r.setupOK = build, false
+	default:
+		r.log.Warn("download page: checking the installer on GitHub", "build", build, "status", res.Status)
+	}
+	return ""
 }
 
 // downloads are the update server's packages the page offers, by key:
 // the app per platform, and the Windows installer (a small bootstrapper that
-// installs the latest build; it rarely changes, so it lives on stable).
+// installs the latest build; it lives on stable). Builds whose GitHub
+// release has the installer get it from there instead (windows-installer).
 var downloads = []struct{ key, pkg, channel, platform string }{
 	{"windows-amd64", "blite", "", "windows-amd64"},
 	{"linux-amd64", "blite", "", "linux-amd64"},
@@ -294,6 +349,11 @@ func (r *releases) get(ctx context.Context) map[string]*release {
 		}
 		if old := r.byPlatform[d.key]; old != nil {
 			m[d.key] = old
+		}
+	}
+	if w := m["windows-amd64"]; w != nil {
+		if u := r.setupURL(ctx, &c, w.Build); u != "" {
+			m["windows-installer"] = &release{Platform: w.Platform, Build: w.Build, Filename: setupAsset, URL: u, Released: w.Released}
 		}
 	}
 	if len(m) > 0 || r.byPlatform == nil {
@@ -363,9 +423,9 @@ func (s *Server) handleDownloadPage(w http.ResponseWriter, r *http.Request) {
 	downloadTmpl.Execute(w, data)
 }
 
-// handleDownload sends the latest download: windows (the installer, or the
-// zip while no installer is published), windows-zip (the portable zip),
-// linux or android (the APK).
+// handleDownload sends the latest download: windows (the installer from the
+// current build's GitHub release, else the update server's, else the zip),
+// windows-zip (the portable zip), linux or android (the APK).
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	if r.PathValue("platform") == "android" {
 		a := s.android.get(r.Context())
@@ -381,8 +441,10 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	var x *release
 	switch p := r.PathValue("platform"); p {
 	case "windows":
-		if x = rel["windows-setup"]; x == nil {
-			x = rel["windows-amd64"]
+		for _, k := range []string{"windows-installer", "windows-setup", "windows-amd64"} {
+			if x = rel[k]; x != nil {
+				break
+			}
 		}
 	case "windows-zip":
 		x = rel["windows-amd64"]

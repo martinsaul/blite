@@ -5,12 +5,9 @@ package session
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -4096,61 +4093,6 @@ func (s *Session) Close() {
 	s.mesh.Close()
 	close(s.done)
 	s.changed()
-}
-
-// ParseLink accepts https://host/j/CODE#password and bshare:// or
-// blite://join/CODE#password.
-func ParseLink(s string) (code, pw string, err error) {
-	u, err := parseURLRedacted(strings.TrimSpace(s))
-	if err != nil {
-		return "", "", err
-	}
-	var path string
-	switch u.Scheme {
-	case "bshare", "blite":
-		path = strings.TrimPrefix(u.Host+u.Path, "join")
-	case "https", "http":
-		path = strings.TrimPrefix(u.Path, "/j")
-	default:
-		return "", "", fmt.Errorf("unknown link scheme %q", u.Scheme)
-	}
-	code = strings.Trim(path, "/")
-	pw = u.Fragment // already percent-decoded by url.Parse
-	if code == "" {
-		return "", "", errors.New("link needs a room code")
-	}
-	return code, pw, nil
-}
-
-// ShareLink builds the https share link for a room on the given signaling server.
-func ShareLink(server, room, pw string, e2ee bool) string {
-	u, err := url.Parse(server)
-	if err != nil {
-		return ""
-	}
-	l := "https://" + u.Host + "/j/" + room
-	if e2ee {
-		l += "?e2ee=1"
-	}
-	if pw != "" {
-		l += "#" + url.PathEscape(pw)
-	}
-	return l
-}
-
-// DisplayCode formats a room code as XXXX-XXXX.
-func DisplayCode(c string) string {
-	if len(c) == 8 {
-		return c[:4] + "-" + c[4:]
-	}
-	return c
-}
-
-// RandomPassword returns 72 random bits as 12 URL-safe characters.
-func RandomPassword() string {
-	b := make([]byte, 9)
-	rand.Read(b)
-	return base64.RawURLEncoding.EncodeToString(b)
 }
 
 func buildOf(c *proto.ClientMeta) int {
