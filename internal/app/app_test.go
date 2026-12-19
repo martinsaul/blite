@@ -683,3 +683,27 @@ func TestKickLogsAndSurfacesErrors(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+// TestOfferUpdateReport: a report that is only about a failed update is
+// flagged so the question says so; a crash offer clears the flag.
+func TestOfferUpdateReport(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AppData", t.TempDir())
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a := New(session.Config{Name: "alice", View: "none", Log: quiet}, "none")
+	noop := func(context.Context, bool) error { return nil }
+	a.OfferUpdateReport(noop)
+	if st := a.State().(UIState); !st.CrashReport || !st.CrashReportUpdate {
+		t.Fatalf("update offer: pending=%v update=%v", st.CrashReport, st.CrashReportUpdate)
+	}
+	a.OfferCrashReport(noop)
+	if st := a.State().(UIState); !st.CrashReport || st.CrashReportUpdate {
+		t.Fatalf("crash offer: pending=%v update=%v", st.CrashReport, st.CrashReportUpdate)
+	}
+	if err := a.AnswerCrashReport(context.Background(), false, false); err != nil {
+		t.Fatal(err)
+	}
+	if st := a.State().(UIState); st.CrashReport || st.CrashReportUpdate {
+		t.Fatalf("after answer: pending=%v update=%v", st.CrashReport, st.CrashReportUpdate)
+	}
+}

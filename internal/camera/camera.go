@@ -33,6 +33,15 @@ type Camera struct {
 // Source is the camera's source string, "camera:<id>".
 func (c Camera) Source() string { return Source(c.ID) }
 
+// BaseName is the camera's name without a " (2)" suffix: what Find and
+// Remember match on.
+func (c Camera) BaseName() string {
+	if c.base != "" {
+		return c.base
+	}
+	return c.Name
+}
+
 // Backends.
 const (
 	BackendMF       = "mf"       // Media Foundation (mfvideosrc device-path)
@@ -89,8 +98,11 @@ func List() ([]Camera, error) {
 		return nil, err
 	}
 	cams := fromDevices(devs, runtime.GOOS, v4l2Resolver(byIDDir))
-	if os.Getenv("BLITE_FAKE_CAMERAS") == "1" {
+	switch os.Getenv("BLITE_FAKE_CAMERAS") {
+	case "1":
 		cams = append(cams, Fakes()...)
+	case movedFakes:
+		cams = append(cams, moved(Fakes())...)
 	}
 	for _, c := range cams {
 		names[c.ID] = c.base
@@ -129,6 +141,21 @@ func Lookup(id string) (Camera, error) {
 	return Camera{}, ErrNotFound
 }
 
+// Remember tells Lookup the name camera id had (its BaseName), when this
+// run hasn't listed it: an ID kept across a restart can then still find
+// the camera after it moved to another USB port. A name this run saw wins.
+func Remember(id, name string) {
+	name = strings.TrimSpace(name)
+	if id == "" || name == "" {
+		return
+	}
+	mu.Lock()
+	if _, ok := names[id]; !ok {
+		names[id] = name
+	}
+	mu.Unlock()
+}
+
 // Find returns the camera with id, or else the only camera named name
 // (its name without a " (2)" suffix).
 func Find(cams []Camera, id, name string) (Camera, bool) {
@@ -137,12 +164,14 @@ func Find(cams []Camera, id, name string) (Camera, bool) {
 			return c, true
 		}
 	}
-	if name == "" || strings.HasPrefix(id, "test-") {
+	if name == "" {
 		return Camera{}, false
 	}
 	var hit []Camera
 	for _, c := range cams {
-		if c.base == name && c.Backend != BackendTest {
+		// Fake cameras only stand in for each other when they "moved" (tests).
+		fake := c.Backend == BackendTest || strings.HasPrefix(id, "test-")
+		if c.base == name && (!fake || strings.HasSuffix(c.ID, movedSuffix)) {
 			hit = append(hit, c)
 		}
 	}
@@ -340,6 +369,21 @@ func modesOf(cms []gst.CapsMode) []Mode {
 		}
 	}
 	return out
+}
+
+// BLITE_FAKE_CAMERAS=moved lists the fake cameras under other IDs
+// ("test-mjpeg720-moved"), as if plugged into another USB port: a source
+// with the old ID finds them by name (tests of that path).
+const (
+	movedFakes  = "moved"
+	movedSuffix = "-moved"
+)
+
+func moved(cs []Camera) []Camera {
+	for i := range cs {
+		cs[i].ID += movedSuffix
+	}
+	return cs
 }
 
 // Fakes are the test cameras BLITE_FAKE_CAMERAS=1 adds: an MJPEG 720p30

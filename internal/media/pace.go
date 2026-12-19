@@ -32,6 +32,10 @@ type pacer struct {
 	pushed  time.Time     // when a frame last went out
 	slot    time.Time     // the earliest the next new frame goes out
 	again   atomic.Bool   // repeat asked: send last again, as if it were new
+	// reportEOS: the capture ending is an error the pipeline reports (a
+	// camera unplugged); set before start.
+	reportEOS bool
+	p         *Pipeline
 }
 
 // pacerIdle is the longest a pacer waits for a frame at once.
@@ -48,7 +52,7 @@ func paceCapture(p *Pipeline, fps int) (*pacer, error) {
 	if err != nil {
 		return nil, err
 	}
-	pc := &pacer{in: in, out: out, fps: fps, frame: time.Second / time.Duration(fps), window: maxDup(fps)}
+	pc := &pacer{p: p, in: in, out: out, fps: fps, frame: time.Second / time.Duration(fps), window: maxDup(fps)}
 	p.goLoop(pc.step)
 	p.atStop(func() { pc.last.Free() })
 	return pc, nil
@@ -75,6 +79,9 @@ func (pc *pacer) step() bool {
 		case errors.Is(err, gst.ErrTimeout):
 			return true
 		case err != nil:
+			if pc.reportEOS && errors.Is(err, gst.ErrEOS) && !pc.p.stopped() {
+				pc.p.report(gst.ErrEOS)
+			}
 			return false
 		}
 		pc.last.Free()

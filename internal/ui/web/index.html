@@ -128,7 +128,9 @@
         <label><input type="radio" name="src" value="none"> <span data-i18n="Nothing (watch only)">Nothing (watch only)</span></label>
       </div>
       <div class="sources" id="targets" role="radiogroup" data-i18n-aria-label="Monitors and windows" aria-label="Monitors and windows"></div>
-      <p class="small"><button id="refreshSources" type="button" data-i18n="Refresh monitors and windows">Refresh monitors and windows</button> <span class="muted" id="sourcesErr"></span></p>
+      <p class="small muted" id="camerasHead" data-i18n="Cameras" hidden>Cameras</p>
+      <div class="sources" id="cameras" role="radiogroup" data-i18n-aria-label="Cameras" aria-label="Cameras" hidden></div>
+      <p class="small"><button id="refreshSources" type="button" data-i18n="Refresh">Refresh</button> <span class="muted" id="sourcesErr"></span></p>
       <p class="small"><label><span data-i18n="Resolution">Resolution</span>
         <select id="resolution" data-i18n-aria-label="Resolution you share at" aria-label="Resolution you share at">
           <option value="720p" data-i18n="720p (default)">720p (default)</option>

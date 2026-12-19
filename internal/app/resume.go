@@ -3,11 +3,11 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"time"
 
+	"blite/internal/camera"
 	"blite/internal/session"
 )
 
@@ -131,17 +131,16 @@ func (a *App) Resume(ctx context.Context) (ok bool, err error) {
 		a.setErr("could not rejoin the call after the update: " + err.Error())
 		return true, err
 	}
+	if id, ok := camera.ParseSource(string(r.Source)); ok {
+		camera.Remember(id, r.SourceName) // the camera may have another ID after the restart
+	}
 	a.adoptAs(s, r.Source)
-	var errs []error
 	// Not the test tone: a new build starts without it, in case it was
 	// left on.
 	if r.Audio.Mode != "" && r.Audio.Mode != "none" && r.Audio.Mode != "test" {
 		if err := s.SetAudio(r.Audio); err != nil {
-			errs = append(errs, errors.New("audio: "+err.Error()))
+			a.setErr("rejoined, but could not restore the audio: " + err.Error())
 		}
-	}
-	if err := errors.Join(errs...); err != nil {
-		a.setErr("rejoined, but could not restore " + err.Error())
 	}
 	return true, nil
 }

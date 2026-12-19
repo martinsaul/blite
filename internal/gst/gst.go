@@ -211,6 +211,11 @@ static char *blite_pad_caps(GstElement *e, const char *pad) {
 	return s;
 }
 
+static int blite_has_string_property(GstElement *e, const char *name) {
+	GParamSpec *p = g_object_class_find_property(G_OBJECT_GET_CLASS(e), name);
+	return p != NULL && p->value_type == G_TYPE_STRING && (p->flags & G_PARAM_WRITABLE) != 0;
+}
+
 // Makes a video sink draw into an existing native window.
 static int blite_set_window(GstElement *e, guintptr h) {
 	if (!GST_IS_VIDEO_OVERLAY(e)) return 0;
@@ -791,6 +796,14 @@ func (e *Element) PadCaps(pad string) string {
 	}
 	defer C.g_free(C.gpointer(v))
 	return C.GoString(v)
+}
+
+// HasStringProperty reports whether e has a writable string property
+// called name (SetString on anything else only logs a GLib critical).
+func (e *Element) HasStringProperty(name string) bool {
+	cs := C.CString(name)
+	defer C.free(unsafe.Pointer(cs))
+	return C.blite_has_string_property(e.p, cs) == 1
 }
 
 // GetString reads a string property ("" if unset).

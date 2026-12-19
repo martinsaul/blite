@@ -1345,6 +1345,13 @@ func (m *Mesh) updateHighFPS() {
 // HighFPSCap is the frame rate HIGH runs at for congested viewers (0: full).
 func (m *Mesh) HighFPSCap() int { return int(m.highFPS.Load()) }
 
+// ShareConfig is what SetShareConfig last set: our top height (0: not
+// sharing), HIGH's frame rate, and whether slow viewers step the frame rate.
+func (m *Mesh) ShareConfig() (top, fps int, fpsSteps bool) {
+	sc := m.rend.loadCfg()
+	return sc.top, sc.fps, sc.fpsSteps
+}
+
 // updateLowBitrate runs the LOW encoder at the bitrate of the worst-off peer
 // that receives LOW, capped by any manual upload limit.
 func (m *Mesh) updateLowBitrate() {

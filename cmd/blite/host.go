@@ -30,6 +30,10 @@ type hostRoom struct {
 	E2EE *bool `json:"e2ee,omitempty"`
 }
 
+// minSafeCodeLen is the shortest fixed code that is impractical to find by
+// trying codes against the server's join limits (32^6, about a billion).
+const minSafeCodeLen = 6
+
 // runHost is the hosted relay: it keeps every room in the
 // rooms file open, around the clock, and volunteers as each room's relay.
 // The rooms use fixed codes (server host key, BLITE_HOST_KEY), so their
@@ -55,6 +59,11 @@ func runHost(cfg session.Config, log *slog.Logger, file string) {
 		code := room.NormalizeCode(r.Code)
 		if code == "" || len(r.Password) < room.MinPasswordLen {
 			fatal(log, "rooms file", fmt.Errorf("room %q: bad code or password shorter than %d", r.Code, room.MinPasswordLen))
+		}
+		if len(code) < minSafeCodeLen {
+			// Joins tell a wrong password apart from a missing room (clients
+			// need that), so a short code can be found by guessing.
+			log.Warn("short room code: anyone can find this room by trying codes; use 6 or more characters", "room", room.Display(code))
 		}
 		c := cfg
 		c.HostRoom, c.Name, c.HostOwners = code, r.Name, r.Owners

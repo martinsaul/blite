@@ -349,3 +349,33 @@ func TestEmptyListingIsCached(t *testing.T) {
 		t.Error("Invalidate kept the cache")
 	}
 }
+
+func TestRememberFeedsLookupFallback(t *testing.T) {
+	const id, other = "0123456789ab", "ba9876543210"
+	t.Cleanup(func() {
+		mu.Lock()
+		delete(names, id)
+		delete(names, other)
+		mu.Unlock()
+	})
+	Remember(id, " Desk Cam ")
+	Remember(id, "Other Cam") // the first name kept
+	Remember(other, "")       // nothing to remember
+	mu.Lock()
+	got, has := names[id], names[other] != ""
+	mu.Unlock()
+	if got != "Desk Cam" || has {
+		t.Fatalf("names: %q, other set %v", got, has)
+	}
+	cams := numberNames([]Camera{{ID: "111111111111", Name: "Desk Cam", Backend: BackendV4L2}, {ID: "222222222222", Name: "Desk Cam", Backend: BackendV4L2}})
+	if cams[1].Name != "Desk Cam (2)" || cams[1].BaseName() != "Desk Cam" || (Camera{Name: "X"}).BaseName() != "X" {
+		t.Fatalf("base names: %+v", cams)
+	}
+	// Two cameras with the name: no guess. One: found.
+	if _, ok := Find(cams, id, got); ok {
+		t.Error("Find guessed between two cameras of the same name")
+	}
+	if c, ok := Find(cams[:1], id, got); !ok || c.ID != "111111111111" {
+		t.Errorf("Find by remembered name: %+v %v", c, ok)
+	}
+}

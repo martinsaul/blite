@@ -264,15 +264,17 @@ var shareHeights = []int{720, 1080, 2160}
 type Fitted struct {
 	Mode   Mode   // the camera mode to open (zero: the camera listed none)
 	Height int    // what we share at: 720, 1080 or 2160
-	FPS    int    // what we share at: 10..60, a multiple of 5
+	FPS    int    // what we share at: 10..60, the camera's whole frame rate (24 stays 24)
 	Note   string // why it is less than asked; "" when it isn't
 }
 
 // Fit fits the share setting (wantH, wantFPS) to what cam gives: the
 // height becomes the largest of 720p, 1080p and 2160p at or below the
 // mode's (and the wanted) height, 720p at least (a 480p webcam is scaled
-// up); the frame rate becomes min(wantFPS, the mode's), rounded to a step
-// of 5 so 29.97 becomes 30.
+// up); the frame rate becomes min(wantFPS, the mode's), rounded to a whole
+// number so 29.97 becomes 30 and 24 stays 24 (sharing a 24 fps camera at 25
+// would repeat a frame every second; the encoder and the viewers' frame
+// rate ladder take any whole rate).
 func Fit(cam Camera, wantH, wantFPS int) Fitted {
 	if wantH < shareHeights[0] {
 		wantH = shareHeights[0]
@@ -291,7 +293,7 @@ func Fit(cam Camera, wantH, wantFPS int) Fitted {
 			f.Height = h
 		}
 	}
-	modeFPS := int(math.Round(m.FPS()/5)) * 5
+	modeFPS := int(math.Round(m.FPS()))
 	if modeFPS > 0 {
 		f.FPS = min(max(min(wantFPS, modeFPS), 10), 60)
 	}
@@ -299,17 +301,14 @@ func Fit(cam Camera, wantH, wantFPS int) Fitted {
 	if m.Variable() || m.FPS() <= 0 {
 		real = strconv.Itoa(f.FPS)
 	}
-	then := "sharing at that."
-	if math.Abs(m.FPS()-float64(f.FPS)) > fpsSlack && !m.Variable() {
-		then = fmt.Sprintf("sharing at %dp at %d fps.", f.Height, f.FPS)
-	}
-	switch {
-	case m.H < f.Height:
-		f.Note = fmt.Sprintf("Your camera gives at most %dp at %s fps; sharing at %dp at %d fps, scaled up.", m.H, real, f.Height, f.FPS)
-	case f.Height < wantH:
-		f.Note = fmt.Sprintf("Your camera gives at most %dp at %s fps; %s", f.Height, real, then)
-	case f.FPS < wantFPS:
-		f.Note = fmt.Sprintf("Your camera gives at most %s fps at %dp; %s", real, f.Height, then)
+	// Two whole sentences, each a key of the translations.
+	if m.H < f.Height || f.Height < wantH || f.FPS < wantFPS {
+		top := min(m.H, f.Height) // the mode's height, or the share's below it
+		if math.Abs(m.FPS()-float64(f.FPS)) <= fpsSlack && m.H >= f.Height || m.Variable() && m.H >= f.Height {
+			f.Note = fmt.Sprintf("Your camera gives at most %dp at %s fps; sharing at that.", top, real)
+		} else {
+			f.Note = fmt.Sprintf("Your camera gives at most %dp at %s fps; sharing at %dp at %d fps.", top, real, f.Height, f.FPS)
+		}
 	}
 	return f
 }

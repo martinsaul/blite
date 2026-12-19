@@ -51,7 +51,7 @@ type PathRates struct {
 // ShareChains are the chains a share of kind can scale and convert on,
 // best first.
 func ShareChains(kind SourceKind) []Chain {
-	src, err := sourceElements(kind)
+	src, _, err := sourceElements(kind, highLayers[Res720])
 	if err != nil {
 		return nil
 	}
@@ -65,7 +65,7 @@ func ShareChains(kind SourceKind) []Chain {
 // on chain, then the leaky queue) into a fakesink instead of an encoder:
 // what the capture and conversion manage when no encoder holds anything up.
 func ProbeSharePath(kind SourceKind, l Layer, format string, chain Chain, warm, dur time.Duration) (PathRates, error) {
-	src, err := sourceElements(kind)
+	src, setup, err := sourceElements(kind, l)
 	if err != nil {
 		return PathRates{}, err
 	}
@@ -76,6 +76,12 @@ func ProbeSharePath(kind SourceKind, l Layer, format string, chain Chain, warm, 
 		return r, err
 	}
 	defer p.Stop()
+	p.scrub = setup.scrub
+	if setup.configure != nil {
+		if err := setup.configure(p); err != nil {
+			return r, p.clean(err)
+		}
+	}
 	if _, err := paceCapture(p, l.FPS); err != nil {
 		return r, err
 	}
@@ -197,9 +203,12 @@ func BenchSource(l Layer, format string, warm, dur time.Duration) (Rate, error) 
 // second (0: let the source pick, as a share does on Windows), and counts
 // what arrives, with nothing after it.
 func ProbeCapture(kind SourceKind, fps int, warm, dur time.Duration) (Rate, error) {
-	src, err := sourceElements(kind)
+	src, setup, err := sourceElements(kind, Layer{Height: 720, FPS: max(fps, 30)})
 	if err != nil {
 		return Rate{}, err
+	}
+	if setup.configure != nil {
+		return Rate{}, errors.New("cameras aren't probed here: share one instead")
 	}
 	return measure(downloaded(src, fps)+" ! identity name=counted ! fakesink sync=false", warm, dur)
 }

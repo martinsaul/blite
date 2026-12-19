@@ -521,8 +521,10 @@ async function loadSources() {
   if (!r.ok) return;
   const j = await r.json();
   $("sourcesErr").textContent = j.error ? t("Can't list windows: {{.Err}}", { Err: j.error }) : "";
-  const box = $("targets");
+  // Monitors and windows, then the cameras under their own heading.
+  const box = $("targets"), cams = $("cameras");
   box.replaceChildren();
+  cams.replaceChildren();
   for (const tg of j.targets || []) {
     const lab = document.createElement("label");
     const rb = document.createElement("input");
@@ -532,9 +534,15 @@ async function loadSources() {
     rb.checked = (pendingSource || (current && current.session && current.session.source)) === tg.source;
     rb.disabled = !!pendingSource;
     rb.onchange = () => setSource(tg.source);
+    if (tg.kind === "camera") {
+      lab.append(rb, tg.name);
+      cams.append(lab);
+      continue;
+    }
     lab.append(rb, tg.kind === "monitor" ? t("Monitor: {{.Name}}", { Name: tg.name }) : t("Window: {{.Name}}", { Name: tg.name }));
     box.append(lab);
   }
+  $("camerasHead").hidden = cams.hidden = cams.childElementCount === 0;
 }
 
 async function loadAudio() {

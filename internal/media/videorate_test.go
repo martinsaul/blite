@@ -230,7 +230,7 @@ func shareChange(t *testing.T, enc encoder, fps, thin int) {
 	layers[Low] = Layer{Width: 320, Height: 180, FPS: 15, BitrateKbs: 300}
 	var mu sync.Mutex
 	aus := make([][]time.Time, NumLayers)
-	vs, err := startVideoChain(changeFeed, ChainCPU, layers, enc, "", func(layer int, au AccessUnit) {
+	vs, err := startVideoChain(changeFeed, srcSetup{}, ChainCPU, layers, enc, "", func(layer int, au AccessUnit) {
 		mu.Lock()
 		aus[layer] = append(aus[layer], time.Now())
 		mu.Unlock()
@@ -304,7 +304,7 @@ func TestStillScreenKeyframe(t *testing.T) {
 	layers[Low] = Layer{Width: 320, Height: 180, FPS: 15, BitrateKbs: 300}
 	var mu sync.Mutex
 	keys := make([][]time.Time, NumLayers)
-	vs, err := startVideoChain(changeFeed, ChainCPU, layers, enc, "", func(layer int, au AccessUnit) {
+	vs, err := startVideoChain(changeFeed, srcSetup{}, ChainCPU, layers, enc, "", func(layer int, au AccessUnit) {
 		if annexBKey(au.Data) {
 			mu.Lock()
 			keys[layer] = append(keys[layer], time.Now())

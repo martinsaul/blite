@@ -82,11 +82,11 @@ func TestPickModeAndFit(t *testing.T) {
 		noteMatch string // "" = no note
 	}{
 		{"C920 720p30", c920, 720, 30, mjpg(1280, 720, 30, 1), 720, 30, ""},
-		{"C920 720p60", c920, 720, 60, mjpg(1280, 720, 30, 1), 720, 30, "at most 30 fps"},
+		{"C920 720p60", c920, 720, 60, mjpg(1280, 720, 30, 1), 720, 30, "at 30 fps; sharing at that."},
 		{"C920 1080p30", c920, 1080, 30, mjpg(1920, 1080, 30, 1), 1080, 30, ""},
-		{"C920 1080p60", c920, 1080, 60, mjpg(1920, 1080, 30, 1), 1080, 30, "at most 30 fps"},
+		{"C920 1080p60", c920, 1080, 60, mjpg(1920, 1080, 30, 1), 1080, 30, "at 30 fps; sharing at that."},
 		{"C920 2160p30 (not the 5 fps raw 2304x1536)", c920, 2160, 30, mjpg(1920, 1080, 30, 1), 1080, 30, "at most 1080p at 30 fps"},
-		{"MS2109 1080p60", ms2109, 1080, 60, mjpg(1920, 1080, 30, 1), 1080, 30, "at most 30 fps"},
+		{"MS2109 1080p60", ms2109, 1080, 60, mjpg(1920, 1080, 30, 1), 1080, 30, "at 30 fps; sharing at that."},
 		{"MS2109 2160p30 (16:9 1080p over 4:3 1200p)", ms2109, 2160, 30, mjpg(1920, 1080, 30, 1), 1080, 30, "at most 1080p"},
 		{"MS2109 720p30 (exact 720 over 768)", ms2109, 720, 30, mjpg(1280, 720, 30, 1), 720, 30, ""},
 		{"Elgato 1080p60", elgato, 1080, 60, raw("NV12", 1920, 1080, 60, 1), 1080, 60, ""},
@@ -96,10 +96,10 @@ func TestPickModeAndFit(t *testing.T) {
 		{"loopback 720p30", loopback, 720, 30, raw("NV12", 1280, 720, 30, 1), 720, 30, ""},
 		{"loopback 1080p60", loopback, 1080, 60, raw("NV12", 1920, 1080, 60, 1), 1080, 60, ""},
 		{"loopback 2160p60", loopback, 2160, 60, raw("NV12", 3840, 2160, 60, 1), 2160, 60, ""},
-		{"OBS 1080p60", obs, 1080, 60, raw("NV12", 1920, 1080, 30, 1), 1080, 30, "at most 30 fps"},
+		{"OBS 1080p60", obs, 1080, 60, raw("NV12", 1920, 1080, 30, 1), 1080, 30, "at 30 fps; sharing at that."},
 		{"OBS 720p30", obs, 720, 30, raw("NV12", 1920, 1080, 30, 1), 720, 30, ""},
-		{"4:3 480p 720p30 (raw, scaled up)", vga, 720, 30, raw("YUY2", 640, 480, 30, 1), 720, 30, "480p at 30 fps; sharing at 720p at 30 fps, scaled up"},
-		{"4:3 480p 1080p60", vga, 1080, 60, raw("YUY2", 640, 480, 30, 1), 720, 30, "scaled up"},
+		{"4:3 480p 720p30 (raw, scaled up)", vga, 720, 30, raw("YUY2", 640, 480, 30, 1), 720, 30, "at most 480p at 30 fps; sharing at 720p at 30 fps."},
+		{"4:3 480p 1080p60", vga, 1080, 60, raw("YUY2", 640, 480, 30, 1), 720, 30, "at most 480p at 30 fps; sharing at 720p at 30 fps."},
 		{"29.97 1080p30", ntsc, 1080, 30, raw("NV12", 1920, 1080, 30000, 1001), 1080, 30, ""},
 		{"59.94 1080p60", ntsc, 1080, 60, raw("NV12", 1920, 1080, 60000, 1001), 1080, 60, ""},
 		{"59.94 720p30", ntsc, 720, 30, raw("NV12", 1280, 720, 30000, 1001), 720, 30, ""},
@@ -225,8 +225,13 @@ func TestVariableRateAndTinyModes(t *testing.T) {
 
 func TestFitNoteGivesRealRate(t *testing.T) {
 	f := Fit(Camera{Modes: []Mode{mjpg(1920, 1080, 24, 1)}}, 1080, 30)
-	if f.FPS != 25 || !strings.Contains(f.Note, "at most 24 fps at 1080p") || !strings.Contains(f.Note, "sharing at 1080p at 25 fps") {
+	if f.FPS != 24 || f.Note != "Your camera gives at most 1080p at 24 fps; sharing at that." {
 		t.Errorf("24 fps: %+v", f)
+	}
+	// 7.5 fps: shared at the 10 fps floor, and the note says so.
+	f = Fit(Camera{Modes: []Mode{raw("YUY2", 1280, 720, 15, 2)}}, 720, 30)
+	if f.FPS != 10 || !strings.Contains(f.Note, "Your camera gives at most 720p at 7.5 fps; sharing at 720p at 10 fps.") {
+		t.Errorf("7.5 fps: %+v", f)
 	}
 	f = Fit(Camera{Modes: []Mode{raw("NV12", 1280, 720, 30000, 1001)}}, 1080, 30)
 	if f.Note != "Your camera gives at most 720p at 29.97 fps; sharing at that." {

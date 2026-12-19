@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"blite/internal/camera"
 	"blite/internal/capture"
 	"blite/internal/gst"
 )
@@ -175,6 +176,17 @@ func TopHeight(r Resolution) int {
 	return hi.Height
 }
 
+// ResolutionFor is the resolution whose HIGH layer is height tall (720p
+// for anything else).
+func ResolutionFor(height int) Resolution {
+	for r, l := range highLayers {
+		if l.Height == height {
+			return r
+		}
+	}
+	return Res720
+}
+
 // RenditionsBelow lists the rendition heights a top of height top can
 // offer, largest first: 4K has 1080p, 720p and 540p; 1080p has 720p and 540p;
 // 720p has 540p.
@@ -280,17 +292,23 @@ const (
 	SourceX11    SourceKind = "x11"    // whole X11 screen (alias of screen on Linux)
 )
 
-// Sources also take "monitor:<arg>" and "window:<id>" from capture.List.
-func sourceElements(k SourceKind) (string, error) {
+// Sources also take "monitor:<arg>" and "window:<id>" from capture.List,
+// and "camera:<id>" from camera.List. hi is the HIGH layer (a camera opens
+// the mode that fits it).
+func sourceElements(k SourceKind, hi Layer) (string, srcSetup, error) {
 	if k == SourceScreen {
 		if runtime.GOOS == "windows" {
 			// Windows Graphics Capture, in GPU memory (captureChain).
-			return "d3d11screencapturesrc show-cursor=true capture-api=wgc", nil
+			return "d3d11screencapturesrc show-cursor=true capture-api=wgc", srcSetup{}, nil
 		}
 		k = SourceX11
 	}
+	if id, ok := strings.CutPrefix(string(k), camera.SourcePrefix); ok {
+		return cameraElements(id, hi)
+	}
 	if kind, arg, ok := strings.Cut(string(k), ":"); ok {
-		return targetElements(kind, arg)
+		desc, err := targetElements(kind, arg)
+		return desc, srcSetup{}, err
 	}
 	switch k {
 	case SourceTest:
@@ -298,11 +316,11 @@ func sourceElements(k SourceKind) (string, error) {
 		if gst.HasFactory("timeoverlay") { // pango plugin; not in every minimal install
 			src += " ! timeoverlay font-desc=\"Sans 36\""
 		}
-		return src, nil
+		return src, srcSetup{}, nil
 	case SourceX11:
-		return "ximagesrc use-damage=false show-pointer=true", nil
+		return "ximagesrc use-damage=false show-pointer=true", srcSetup{}, nil
 	}
-	return "", fmt.Errorf("unknown source %q", k)
+	return "", srcSetup{}, fmt.Errorf("unknown source %q", k)
 }
 
 // targetElements captures one monitor or window. Windows of any size are
@@ -420,10 +438,15 @@ func convertScale() string {
 }
 
 // ValidSource reports whether k is a source kind StartVideoSource accepts.
+// A camera source is only parsed: whether it is connected shows at start.
 func ValidSource(k SourceKind) bool {
 	switch k {
 	case SourceTest, SourceScreen, SourceX11:
 		return true
+	}
+	if strings.HasPrefix(string(k), camera.SourcePrefix) {
+		_, ok := camera.ParseSource(string(k))
+		return ok
 	}
 	kind, arg, ok := strings.Cut(string(k), ":")
 	if !ok {
@@ -524,8 +547,9 @@ type AccessUnit struct {
 type Pipeline struct {
 	g       *gst.Pipeline
 	els     []*gst.Element
-	loops   []func() bool // registered before start, run after Play
-	stops   []func()      // run by Stop once the loops ended
+	loops   []func() bool     // registered before start, run after Play
+	stops   []func()          // run by Stop once the loops ended
+	scrub   func(error) error // rewrites bus errors (hides device paths); nil = as is
 	Err     chan error
 	done    chan struct{}
 	wg      sync.WaitGroup
@@ -582,8 +606,13 @@ func (p *Pipeline) atStop(f func()) { p.stops = append(p.stops, f) }
 
 func (p *Pipeline) start() error {
 	if err := p.g.Play(); err != nil {
+		// A source that fails to open (a busy or denied camera) says why on
+		// the bus; that beats "failed to start".
+		if be := p.g.BusError(0); be != nil && !errors.Is(be, gst.ErrEOS) {
+			err = be
+		}
 		p.Stop()
-		return err
+		return p.clean(err)
 	}
 	p.started = true
 	for _, f := range p.loops {
@@ -595,13 +624,25 @@ func (p *Pipeline) start() error {
 		if err == nil {
 			return true
 		}
-		select {
-		case p.Err <- err:
-		default:
-		}
+		p.report(err)
 		return false
 	})
 	return nil
+}
+
+// report hands the first error (or ErrEOS) to Err.
+func (p *Pipeline) report(err error) {
+	select {
+	case p.Err <- p.clean(err):
+	default:
+	}
+}
+
+func (p *Pipeline) clean(err error) error {
+	if p.scrub == nil || err == nil {
+		return err
+	}
+	return p.scrub(err)
 }
 
 // Stop tears the pipeline down: stop loops, NULL the pipeline (unblocking
@@ -663,6 +704,7 @@ type VideoSource struct {
 	live         sync.Once // counted out of liveSources once
 	idleMu       sync.Mutex
 	idle         bool // paused by SetIdle (idleMu)
+	resumes      atomic.Int64
 }
 
 // liveSources counts started, not yet stopped, video sources (tests).
@@ -703,6 +745,9 @@ func StartVideoSourceLayers(kind SourceKind, layers []Layer, encoderForce, previ
 		if err == nil {
 			liveSources.Add(1)
 			return vs, enc.factory, nil
+		}
+		if cameraSourceErr(kind, err) { // another encoder won't open the camera
+			return nil, "", err
 		}
 		Log.Warn("encoder failed, trying the next", "encoder", enc.factory, "height", layers[High].Height, "err", err)
 		lastErr = fmt.Errorf("%s: %w", enc.factory, err)
@@ -747,23 +792,23 @@ func maxDup(fps int) time.Duration {
 // startVideoSource starts a share of kind with enc. If its GPU chain
 // fails, it tries the CPU's.
 func startVideoSource(kind SourceKind, layers []Layer, enc encoder, preview string, onAU func(layer int, au AccessUnit)) (*VideoSource, error) {
-	src, err := sourceElements(kind)
+	src, setup, err := sourceElements(kind, layers[High])
 	if err != nil {
 		return nil, err
 	}
 	chain := chainFor(src)
-	vs, err := startVideoChain(src, chain, layers, enc, preview, onAU)
+	vs, err := startVideoChain(src, setup, chain, layers, enc, preview, onAU)
 	if err == nil || chain != ChainGPU || ForceChain == ChainGPU {
 		return vs, err
 	}
 	Log.Warn("converting the capture on the GPU failed, trying the CPU", "encoder", enc.factory, "err", err)
-	if vs, err = startVideoChain(src, ChainCPU, layers, enc, preview, onAU); err == nil {
+	if vs, err = startVideoChain(src, setup, ChainCPU, layers, enc, preview, onAU); err == nil {
 		gpuChainFailed.Store(true) // the encoder works, the GPU chain didn't
 	}
 	return vs, err
 }
 
-func startVideoChain(src string, chain Chain, layers []Layer, enc encoder, preview string, onAU func(layer int, au AccessUnit)) (*VideoSource, error) {
+func startVideoChain(src string, setup srcSetup, chain Chain, layers []Layer, enc encoder, preview string, onAU func(layer int, au AccessUnit)) (*VideoSource, error) {
 	hi := layers[High]
 	branches := []string{captureBranch(src, enc.format(), hi, chain) + " ! tee name=t"}
 	for i, l := range layers {
@@ -793,29 +838,46 @@ func startVideoChain(src string, chain Chain, layers []Layer, enc encoder, previ
 		// channels, not one capsfilter changed while running: frames of
 		// the old size still on their way then broke videoconvert's
 		// mapping (gst_video_frame_map_id criticals).
+		// A camera's own picture is mirrored, as people expect of a
+		// self-view; viewers get it the right way round.
+		flip := ""
+		if setup.mirror && gst.HasFactory("videoflip") {
+			flip = "videoflip video-direction=horiz ! "
+		}
 		for _, big := range []bool{false, true} {
 			name, ch := "preview", preview
 			if big {
 				name, ch = "previewbig", PreviewBigChannel(preview)
 			}
 			branches = append(branches, fmt.Sprintf("t. ! queue max-size-buffers=1 leaky=downstream ! valve name=%s drop=true ! "+
-				"videoscale ! videorate drop-only=true ! %s ! identity name=%sed ! intervideosink channel=%s sync=false async=false",
-				name, previewCaps(big, hi.Width, hi.Height, hi.FPS), name, ch))
+				"videoscale ! videorate drop-only=true ! %s ! %sidentity name=%sed ! intervideosink channel=%s sync=false async=false",
+				name, previewCaps(big, hi.Width, hi.Height, hi.FPS), flip, name, ch))
 		}
 	}
 	p, err := launch(strings.Join(branches, "  "))
 	if err != nil {
 		return nil, err
 	}
+	p.scrub = setup.scrub
+	if setup.configure != nil {
+		if err := setup.configure(p); err != nil {
+			p.Stop()
+			return nil, p.clean(err)
+		}
+	}
 	pc, err := paceCapture(p, hi.FPS)
 	if err != nil {
 		p.Stop()
 		return nil, err
 	}
+	// The source ended (a camera unplugged, test-fail). The bus may never
+	// say so (the end stops at the pacer's appsink), so the pacer does.
+	pc.reportEOS = setup.mirror
 	if err := p.goPrints(); err != nil {
 		p.Stop()
 		return nil, err
 	}
+	encodedOne, encodedOnce := make(chan struct{}), new(sync.Once)
 	vs := &VideoSource{Pipeline: p, pacer: pc, chain: chain, lastKey: make([]time.Time, len(layers)),
 		sinks: make([]*gst.Element, len(layers)), encs: make([]*gst.Element, len(layers))}
 	for i, l := range layers {
@@ -846,6 +908,7 @@ func startVideoChain(src string, chain Chain, layers []Layer, enc encoder, previ
 			if d <= 0 || d > time.Second {
 				d = frame
 			}
+			encodedOnce.Do(func() { close(encodedOne) })
 			onAU(layer, AccessUnit{Data: data, Duration: d})
 			return true
 		})
@@ -884,12 +947,23 @@ func startVideoChain(src string, chain Chain, layers []Layer, enc encoder, previ
 		return nil, err
 	}
 	// A hardware encoder can accept PLAYING and fail a moment later (no
-	// device, driver too old): give it a beat before declaring success.
+	// device, driver too old), often only at its first frame: give it a
+	// beat before declaring success. A screen's first frame comes at once;
+	// a camera's can take seconds (mfvideosrc), so a camera waits for its
+	// first encoded frame, up to cameraEncodeWait, for the encoder
+	// fallback to still apply. A camera with no frame by then is the
+	// session's stall watch's to judge.
+	ready := (<-chan struct{})(nil) // a screen: never, just the beat
+	wait := 300 * time.Millisecond
+	if setup.mirror {
+		ready, wait = encodedOne, cameraEncodeWait
+	}
 	select {
 	case err := <-p.Err:
 		vs.Stop()
 		return nil, err
-	case <-time.After(300 * time.Millisecond):
+	case <-ready:
+	case <-time.After(wait):
 	}
 	return vs, nil
 }
@@ -968,6 +1042,7 @@ func (vs *VideoSource) SetIdle(idle bool) {
 		return
 	}
 	vs.idle = false
+	vs.resumes.Add(1)
 	Log.Info("capture resumed")
 	now := time.Now()
 	vs.keyMu.Lock()
@@ -1038,6 +1113,20 @@ func (vs *VideoSource) PreviewFrames() int {
 	}
 	return n
 }
+
+// CapturedFrames is how many frames the capture delivered, before the
+// pacer's repeats (-1 if unknown).
+func (vs *VideoSource) CapturedFrames() int {
+	vs.life.RLock()
+	defer vs.life.RUnlock()
+	if vs.captured == nil {
+		return -1
+	}
+	return vs.captured.Load()
+}
+
+// Resumes is how many times SetIdle resumed the capture.
+func (vs *VideoSource) Resumes() int64 { return vs.resumes.Load() }
 
 // OfferedFrames is how many frames the capture handed to the encoders (-1
 // if unknown). A still window offers few: capture only delivers changes.

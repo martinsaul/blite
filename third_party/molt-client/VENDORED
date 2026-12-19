@@ -1,3 +1,6 @@
 Vendored client of the Molt update service (stdlib only).
+Includes upstream's failure reports (report.go) from commit 9f9c5be
+(2026-12-07). Nothing is sent unless the app calls Report (AutoReports
+stays off).
 
 Licensed under the GNU AGPL-3.0, like the rest of blite (see LICENSE).

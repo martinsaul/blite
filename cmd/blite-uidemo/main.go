@@ -22,7 +22,7 @@
 //	help          Control window with ? menu open
 //	updated       Home screen with the changes since the last update
 //	update-notice Home screen with a new update's notice in the corner
-//	picker        "Share a monitor or window" with made-up displays and windows
+//	picker        "Share a monitor, window or camera" with made-up displays, windows and cameras
 //	leave         In-call control window asking "Leave the session?"
 //	logs-sent     In-call control window after Help > Send logs
 //	logs-failed   The same when sending the logs fails
@@ -454,7 +454,7 @@ func main() {
 	nui.Run(d, opts)
 }
 
-// demoTargets are made-up displays and windows for the source picker.
+// demoTargets are made-up displays, windows and cameras for the source picker.
 func demoTargets() ([]capture.Target, error) {
 	return []capture.Target{
 		{Kind: "monitor", Name: "DP-1 (5120x2880), primary", Source: "monitor:0,0,5120,2880", Primary: true},
@@ -464,6 +464,8 @@ func demoTargets() ([]capture.Target, error) {
 		{Kind: "window", Name: "~/projects - Terminal", Source: "window:0x3", App: "Gnome-terminal"},
 		{Kind: "window", Name: "notes.txt - Text Editor", Source: "window:0x4", App: "xed"},
 		{Kind: "window", Name: "Untitled Window", Source: "window:0x5", App: "legacy"},
+		{Kind: "camera", Name: "HD Pro Webcam C920", Source: "camera:3f9a01c2b7e4"},
+		{Kind: "camera", Name: "USB Video Capture", Source: "camera:7c21d0e85a96"},
 	}, nil
 }
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"blite/internal/audio"
+	"blite/internal/camera"
 	"blite/internal/capture"
 	"blite/internal/i18n"
 	"blite/internal/identity"
@@ -64,6 +65,7 @@ type App struct {
 	hideChangelog bool
 	crashAnswer   func(ctx context.Context, send bool) error
 	crashPending  bool
+	crashUpdate   bool
 	discord       Discord        // the user's Discord voice channel (RunDiscord)
 	servers       serverSettings // the user's signaling servers; kept on disk
 	picked        string         // the lobby's server for new sessions; "" = the default
@@ -201,8 +203,8 @@ func New(cfg session.Config, def media.SourceKind) *App {
 
 // ShareConfig describes our current or pre-call share options for the UI.
 type ShareConfig struct {
-	Source             string          `json:"source"`                    // "primary", "none", "screen", "test", "monitor:...", "window:..."
-	SourceName         string          `json:"-"`                         // a picked window's title (or app) or monitor's name; never a handle. Not in JSON: logs carry the state
+	Source             string          `json:"source"`                    // "primary", "none", "screen", "test", "monitor:...", "window:...", "camera:..."
+	SourceName         string          `json:"-"`                         // a picked window's title (or app), monitor's or camera's name; never a handle or ID. Not in JSON: logs carry the state
 	Resolution         string          `json:"resolution"`                // "720p", "1080p", "2160p"
 	FPS                int             `json:"fps"`                       // 10..60 step 5
 	SlowViewer         string          `json:"slowViewer,omitempty"`      // "" (auto), "resolution", "fps"
@@ -264,7 +266,10 @@ type UIState struct {
 	CrashReports string `json:"crashReports,omitempty"`
 	// CrashReport: an earlier run crashed and waits for the user's answer.
 	CrashReport bool `json:"crashReport,omitempty"`
-	Logs        any  `json:"logs,omitempty"`
+	// CrashReportUpdate: the pending report is only about a failed update
+	// (no crash), so the question says so.
+	CrashReportUpdate bool `json:"crashReportUpdate,omitempty"`
+	Logs              any  `json:"logs,omitempty"`
 	// Reach says whether others can reach us from the internet.
 	Reach *Reach `json:"reach,omitempty"`
 	// Discord: the user's voice channel and its session (nil until the
@@ -282,11 +287,40 @@ type Reach struct {
 	Text string `json:"text"`
 }
 
+// Localized implements ui.Localizer: st with the text made in English
+// (the error, notes, notices, update and log lines) in the app's language,
+// as the native window shows it.
+func (st UIState) Localized() any {
+	st.Error = i18n.Msg(st.Error)
+	if r := st.Reach; r != nil {
+		st.Reach = &Reach{OK: r.OK, Text: i18n.Msg(r.Text)}
+	}
+	if u := st.Update; u != nil {
+		c := *u
+		c.Result, c.Problem = i18n.Msg(c.Result), i18n.Msg(c.Problem)
+		st.Update = &c
+	}
+	if l, ok := st.Logs.(ui.Localizer); ok {
+		st.Logs = l.Localized()
+	}
+	if s := st.Session; s != nil {
+		c := *s
+		c.SourceNote, c.ResolutionNote, c.ShareNotice = i18n.Msg(c.SourceNote), i18n.Msg(c.ResolutionNote), i18n.Msg(c.ShareNotice)
+		c.Members = slices.Clone(c.Members)
+		for i := range c.Members {
+			m := &c.Members[i]
+			m.Notice, m.Hint = i18n.Msg(m.Notice), i18n.Msg(m.Hint)
+		}
+		st.Session = &c
+	}
+	return st
+}
+
 // State implements ui.Backend.
 func (a *App) State() any {
 	a.mu.Lock()
 	s, e, idErr, rejoining, autoWatch, playSounds, hideChangelog := a.sess, a.lastErr, a.identityErr, a.rejoining, a.autoWatch, a.playSounds, a.hideChangelog
-	crashPending := a.crashPending
+	crashPending, crashUpdate := a.crashPending, a.crashUpdate
 	if e == "" && idErr != nil {
 		e = idErr.Error()
 	}
@@ -307,7 +341,7 @@ func (a *App) State() any {
 		Resolution:         string(orAppRes(a.res)),
 		FPS:                opts.FPS,
 		SlowViewer:         opts.SlowViewer,
-		EffectiveSlow:      opts.EffectiveSlowViewer(),
+		EffectiveSlow:      opts.EffectiveSlowViewerFor(media.SourceKind(homeSrc)),
 		MinHeight:          opts.MinHeight,
 		SmallerCopy:        opts.SmallerCopy,
 		KeepQuality:        opts.KeepQuality,
@@ -331,7 +365,7 @@ func (a *App) State() any {
 	recent := a.recentStateLocked()
 	a.mu.Unlock()
 	disk := loadSettings()
-	st := UIState{Share: share, Error: e, Reconnecting: rejoining && s == nil, Version: a.cfg.Client.Label(), Name: a.cfgName(), NameChosen: a.isNameChosen(), AutoWatch: autoWatch, PlaySounds: playSounds, VoiceInSystem: audio.IncludeVoice(), HideChangelog: hideChangelog, AnonymizeLogs: anonymizeLogs(disk), CrashReports: normalizeCrashReports(disk.CrashReports), CrashReport: crashPending, Discord: dc, Servers: servers, Recent: recent}
+	st := UIState{Share: share, Error: e, Reconnecting: rejoining && s == nil, Version: a.cfg.Client.Label(), Name: a.cfgName(), NameChosen: a.isNameChosen(), AutoWatch: autoWatch, PlaySounds: playSounds, VoiceInSystem: audio.IncludeVoice(), HideChangelog: hideChangelog, AnonymizeLogs: anonymizeLogs(disk), CrashReports: normalizeCrashReports(disk.CrashReports), CrashReport: crashPending, CrashReportUpdate: crashPending && crashUpdate, Discord: dc, Servers: servers, Recent: recent}
 	st.OriginalOnly = disk.OriginalOnly
 	if a.cfg.Client != nil {
 		st.Build = a.cfg.Client.Build
@@ -467,9 +501,19 @@ func (a *App) SetCrashReports(mode string) error {
 // OfferCrashReport registers a crash report from an earlier run that waits
 // for the user's answer in the window.
 func (a *App) OfferCrashReport(answer func(ctx context.Context, send bool) error) {
+	a.offerReport(answer, false)
+}
+
+// OfferUpdateReport is OfferCrashReport for a report that is only about a
+// failed update.
+func (a *App) OfferUpdateReport(answer func(ctx context.Context, send bool) error) {
+	a.offerReport(answer, true)
+}
+
+func (a *App) offerReport(answer func(ctx context.Context, send bool) error, update bool) {
 	a.mu.Lock()
 	a.crashAnswer = answer
-	a.crashPending = answer != nil
+	a.crashPending, a.crashUpdate = answer != nil, update
 	a.mu.Unlock()
 	a.bc.Notify()
 }
@@ -688,9 +732,22 @@ func (a *App) adoptAs(s *session.Session, src media.SourceKind) {
 	if src == "primary" {
 		src = media.SourceKind(capture.PrimarySource())
 	}
+	if isCameraSource(string(src)) {
+		// A camera from a flag, a link or a resume: found by its ID, or by
+		// its name if it moved to another USB port; not there, no sharing.
+		k, err := a.findCamera(string(src))
+		if err != nil {
+			a.log.Warn("camera to share", "source", src, "err", err)
+			a.setErr("could not start sharing: " + err.Error())
+			src = "none"
+		} else {
+			src = media.SourceKind(k)
+			a.nameSource(k)
+		}
+	}
 	if src != "" && src != "none" {
 		if err := s.SetSource(src); err != nil {
-			a.setErr("could not start sharing: " + err.Error())
+			a.setErr("could not start sharing: " + sourceErr(string(src), err).Error())
 		}
 	}
 	a.bc.Notify()
@@ -1024,8 +1081,8 @@ func (a *App) Leave() {
 }
 
 // SetSource implements ui.Backend. Outside a session it sets the source new
-// "Go live" sessions start sharing ("primary", "window:...", "screen", "test",
-// or "none").
+// "Go live" sessions start sharing ("primary", "window:...", "camera:...",
+// "screen", "test", or "none"). A camera that isn't connected is an error.
 //
 // Picking another window turns sound on (its app's audio); picking anything
 // else turns off sound that followed a window and keeps a choice the user
@@ -1036,6 +1093,16 @@ func (a *App) SetSource(kind string) error {
 	}
 	a.srcAudioMu.Lock()
 	defer a.srcAudioMu.Unlock()
+	if isCameraSource(kind) {
+		k, err := a.findCamera(kind)
+		if err != nil {
+			return err
+		}
+		kind = k
+	}
+	a.mu.Lock()
+	prevHome, prevInfo, prevAudio := a.homeSource, a.srcInfo, a.audio
+	a.mu.Unlock()
 	a.nameSource(kind)
 	a.mu.Lock()
 	s := a.sess
@@ -1068,11 +1135,22 @@ func (a *App) SetSource(kind string) error {
 	if !follow {
 		s.SetWindowAudio(false)
 	}
-	err := s.SetSource(media.SourceKind(kind))
+	err := shareSource(s, media.SourceKind(kind))
+	if err != nil {
+		// The pick didn't happen: Home keeps the last one, its name and sound.
+		a.mu.Lock()
+		a.homeSource, a.srcInfo, a.audio = prevHome, prevInfo, prevAudio
+		a.mu.Unlock()
+		if !follow && prevAudio.Mode == "window" {
+			s.SetWindowAudio(true)
+		}
+		a.bc.Notify()
+		return sourceErr(kind, err)
+	}
 	if follow {
 		s.SetWindowAudio(true)
 	}
-	return err
+	return nil
 }
 
 // pickSourceLocked makes kind the home source; a different one sets the
@@ -1094,7 +1172,12 @@ func (a *App) pickSourceLocked(kind string) {
 type sourceInfo struct {
 	src, name string
 	pid       int
+	base      string // a camera's name without a " (2)" suffix, kept for a resume
 }
+
+// shareSource is Session.SetSource; tests of what a pick does (sound,
+// names) replace it where capture can't start (no X display).
+var shareSource = (*session.Session).SetSource
 
 // windowPID is capture.WindowPID; tests replace it.
 var windowPID = capture.WindowPID
@@ -1103,6 +1186,10 @@ var windowPID = capture.WindowPID
 // title, or its app when untitled; each pick looks again (titles change).
 // Never the handle in the source string.
 func (a *App) nameSource(kind string) {
+	if isCameraSource(kind) {
+		a.nameCamera(kind)
+		return
+	}
 	if !strings.HasPrefix(kind, "window:") && !strings.HasPrefix(kind, "monitor:") {
 		return
 	}
@@ -1111,8 +1198,59 @@ func (a *App) nameSource(kind string) {
 	if name == "" && a.srcInfo.src == kind { // a window that just closed keeps its last name
 		name = a.srcInfo.name
 	}
-	a.srcInfo = sourceInfo{kind, name, pid}
+	a.srcInfo = sourceInfo{src: kind, name: name, pid: pid}
 	a.mu.Unlock()
+}
+
+// nameCamera names a camera source by its friendly name (camera.Lookup),
+// never its ID; one that just went keeps its last name.
+func (a *App) nameCamera(kind string) {
+	id, _ := camera.ParseSource(kind)
+	cam, err := camera.Lookup(id)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err != nil {
+		if a.srcInfo.src != kind {
+			a.srcInfo = sourceInfo{src: kind}
+		}
+		return
+	}
+	a.srcInfo = sourceInfo{src: kind, name: cam.Name, base: cam.BaseName()}
+}
+
+// findCamera looks camera source kind up: its source string, which names
+// another ID when the camera was found by its name (it moved to another
+// USB port), or an error for people when it isn't connected.
+func (a *App) findCamera(kind string) (string, error) {
+	id, ok := camera.ParseSource(kind)
+	if !ok {
+		return "", errors.New("unknown source")
+	}
+	cam, err := camera.Lookup(id)
+	if err != nil {
+		return "", sourceErr(kind, err)
+	}
+	if cam.ID != id {
+		a.log.Info("camera found by its name", "source", kind, "now", cam.Source(), "name", cam.Name)
+	}
+	return cam.Source(), nil
+}
+
+// sourceErr words a failure to share camera source kind for people, by
+// camera.Classify; other sources' errors pass as they are.
+func sourceErr(kind string, err error) error {
+	if err == nil || !isCameraSource(kind) {
+		return err
+	}
+	switch camera.Classify(err) {
+	case camera.Gone:
+		return errors.New("that camera isn't connected")
+	case camera.Busy:
+		return errors.New("another app is using that camera; close it and try again")
+	case camera.Denied:
+		return errors.New("access to that camera is blocked (privacy settings or permissions)")
+	}
+	return err
 }
 
 // SetResolution implements ui.Backend: 720p, 1080p or 2160p for what we
@@ -1200,14 +1338,29 @@ func (a *App) SetRoomSecurity(requirePw bool, password string, e2ee bool) error 
 	return nil
 }
 
-// Sources implements ui.Backend: monitors and windows that can be shared.
+// Sources implements ui.Backend: monitors, windows and cameras that can be
+// shared. Cameras are listed even where monitors and windows can't be
+// (Wayland).
 func (a *App) Sources() any {
-	ts, err := capture.List()
+	ts, err := ShareTargets()
 	out := map[string]any{"targets": ts}
 	if err != nil {
 		out["error"] = err.Error()
 	}
 	return out
+}
+
+// ShareTargets lists what can be shared: monitors and windows
+// (capture.List), then cameras (Kind "camera", by name, never their device
+// path). Cameras are listed even where monitors and windows can't be
+// (Wayland); the error is then capture's.
+func ShareTargets() ([]capture.Target, error) {
+	ts, err := capture.List()
+	cams, cerr := camera.List()
+	for _, c := range cams {
+		ts = append(ts, capture.Target{Kind: "camera", Name: c.Name, Source: c.Source()})
+	}
+	return ts, errors.Join(err, cerr)
 }
 
 // AudioOptions implements ui.Backend.
@@ -1433,7 +1586,13 @@ func (a *App) leaveForUpdate() (inCall bool) {
 	if s == nil {
 		return false
 	}
-	if err := writeResume(s.Rejoin(), time.Now()); err != nil {
+	rj := s.Rejoin()
+	a.mu.Lock()
+	if isCameraSource(string(rj.Source)) && a.srcInfo.src == string(rj.Source) {
+		rj.SourceName = a.srcInfo.base // finds the camera again if its ID changed
+	}
+	a.mu.Unlock()
+	if err := writeResume(rj, time.Now()); err != nil {
 		a.log.Warn("resume file: the call won't rejoin by itself", "err", err)
 	}
 	s.CloseForUpdate()

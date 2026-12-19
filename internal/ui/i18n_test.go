@@ -157,4 +157,50 @@ func TestI18nEndpoint(t *testing.T) {
 	if want := de["only the room's owner can do that"]; e.Error != want {
 		t.Errorf("error = %q, want %q", e.Error, want)
 	}
+
+	// The backend's English text comes translated: the state's (a
+	// Localizer), in GET and after a POST, and a list's error.
+	note := "Sharing stopped: the window you shared was closed."
+	be.state = noted{note}
+	_, b = get("GET", "/api/state")
+	var st noted
+	json.Unmarshal(b, &st)
+	if st.Note != de[note] || st.Note == note {
+		t.Errorf("state note = %q, want %q", st.Note, de[note])
+	}
+	_, b = get("POST", "/api/watch")
+	var p struct{ State noted }
+	json.Unmarshal(b, &p)
+	if p.State.Note != de[note] {
+		t.Errorf("state after a POST: note = %q, want %q", p.State.Note, de[note])
+	}
+	be.sources = map[string]any{"targets": []string{}, "error": "not in a session"}
+	_, b = get("GET", "/api/sources")
+	json.Unmarshal(b, &e)
+	if want := de["not in a session"]; e.Error != want || want == "" {
+		t.Errorf("sources error = %q, want %q", e.Error, want)
+	}
+
+	// The pages for a missing cookie and for a stale link.
+	for path, key := range map[string]string{
+		"/api/state": "open Bellion Share from its tray icon",
+		"/?t=stale":  "stale link: open Bellion Share from its tray icon",
+	} {
+		res, err := c.Get(base + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if got := strings.TrimSpace(string(b)); res.StatusCode != http.StatusUnauthorized || got != de[key] || got == key {
+			t.Errorf("GET %s = %d %q, want 401 %q", path, res.StatusCode, got, de[key])
+		}
+	}
 }
+
+// noted is a state with a note made in English.
+type noted struct {
+	Note string `json:"note"`
+}
+
+func (n noted) Localized() any { return noted{i18n.Msg(n.Note)} }

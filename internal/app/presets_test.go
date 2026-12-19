@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"blite/internal/audio"
+	"blite/internal/media"
 	"blite/internal/server"
 	"blite/internal/session"
 )
@@ -160,7 +161,7 @@ func TestSourceNameNotInJSON(t *testing.T) {
 	a := New(session.Config{Name: "alice", View: "none", Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, "none")
 	a.SetSource("window:0x307a2")
 	a.mu.Lock()
-	a.srcInfo = sourceInfo{"window:0x307a2", "Secret plans.docx - Word", 4242}
+	a.srcInfo = sourceInfo{src: "window:0x307a2", name: "Secret plans.docx - Word", pid: 4242}
 	a.mu.Unlock()
 	st := a.State().(UIState)
 	if st.Share.SourceName != "Secret plans.docx - Word" {
@@ -230,6 +231,16 @@ func TestGoLiveKeepsSoundChoice(t *testing.T) {
 // screen turns off sound that followed a window and keeps a choice made.
 func TestPickSourceInCall(t *testing.T) {
 	fakeWindowPIDs(t, 4242)
+	// A failed start keeps the last pick; here windows and screens start
+	// as if they could (no display needed).
+	old := shareSource
+	shareSource = func(s *session.Session, k media.SourceKind) error {
+		if k == "none" {
+			return s.SetSource(k)
+		}
+		return s.SetSource(media.SourceTest)
+	}
+	t.Cleanup(func() { shareSource = old })
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ts := httptest.NewServer(server.New(server.Config{Log: quiet}))
 	defer ts.Close()

@@ -23,7 +23,7 @@
 <main id="content" class="legal">
 <div class="page-head"><div class="wrap reading">
 <h1>Privacy Policy</h1>
-<p>Bellion Share is a screen-sharing app for small groups of friends, for Windows and Linux, with an Android app for watching. This policy explains what data they handle. Last updated: December 6, 2026.</p>
+<p>Bellion Share is a screen-sharing app for small groups of friends, for Windows and Linux, with an Android app for watching. This policy explains what data they handle. Last updated: December 7, 2026.</p>
 </div></div>
 <article class="wrap prose reading">
 <h2>What we collect and why</h2>
@@ -42,7 +42,7 @@
 <li><strong>Your IP address and your router.</strong> People in a session connect to each other directly, so they learn each other's IP address. To make that easier, the Windows and Linux app asks your router to open UDP port 30471 (UPnP, NAT-PMP or PCP) by default; start it with <code>-udp-port 0</code> to turn that off. The Android app doesn't.</li>
 <li><strong>Room passwords.</strong> The password in a share link is in the part after <code>#</code>, which your browser doesn't send to us. The app sends it to our server over an encrypted connection to check it when you join; the server keeps only a hash of it, in memory and in its saved sessions, until the session ends.</li>
 <li><strong>Server logs.</strong> Our servers log requests, including IP addresses, for security and abuse prevention. These logs are kept only as long as needed for that.</li>
-<li><strong>Updates.</strong> The app checks our update server for new versions. That server sees your IP address and the app version. The Android app does this by fetching <code>https://bellion.app/download/android.json</code> at most every six hours while it is open; if you installed it from Google Play, updates come from Google Play.</li>
+<li><strong>Updates.</strong> The app checks our update server for new versions. That server sees your IP address and the app version. If an update fails, or is undone because the new version didn't start properly, the app can send a report about it to the update server: the old and new build, what went wrong, and the updater's log for that attempt, filtered like a crash report. It follows the Crash reports setting, so by default it asks first. The update server doesn't store your IP address with the report, and deletes reports after 30 days. The Android app does this by fetching <code>https://bellion.app/download/android.json</code> at most every six hours while it is open; if you installed it from Google Play, updates come from Google Play.</li>
 </ul>
 <h2>What we don't do</h2>
 <p>We don't sell your data, show ads, or use trackers or analytics. We don't record sessions.</p>

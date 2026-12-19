@@ -1,8 +1,8 @@
 # Bellion Share
 
 Peer-to-peer group screen sharing for Windows and Linux. Everyone in a call
-can share a monitor, a window or all their screens, with app audio, at the
-same time. The server only introduces people to each other and never carries
+can share a monitor, a window, all their screens or a camera, with app
+audio, at the same time. The server only introduces people to each other and never carries
 media.
 
 **Download:** [bellion.app](https://bellion.app) ·
@@ -55,6 +55,10 @@ The full guide, with upload sizing, a systemd unit and troubleshooting:
   link. No account needed.
 - Switch what you share at any time in the call; *Share options > Advanced*
   also has all screens combined, a test pattern, or nothing (watch only).
+- Share a camera: webcams, capture cards and virtual cameras (OBS) are
+  listed under *Cameras* in the same picker, opened in the camera's own mode
+  that fits your quality (720p30 by default). Your preview is mirrored;
+  viewers see it the right way round. `blite -cameras` lists what it sees.
 - Quality presets: 720p, 1080p or 4K at 30 fps (sharp text) or 60 fps
   (smooth motion), plus your own (**+** adds one, **x** removes it).
   Bellion Share steps the resolution down when the encoder can't keep up.

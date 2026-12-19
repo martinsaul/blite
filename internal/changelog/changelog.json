@@ -1,5 +1,15 @@
 [
  {
+  "build": 2300,
+  "date": "2026-12-19",
+  "changes": [
+   "You can now share a camera: webcams, USB capture cards and virtual cameras such as OBS, on Windows and Linux. They are listed under Cameras when you pick what to share. Your own preview is mirrored; viewers see the picture the right way round. The camera turns off as soon as you stop sharing.",
+   "When an update fails to install, the report follows your crash-report setting.",
+   "The web page shows the app's messages in your chosen language.",
+   "Self-hosted servers warn about fixed room codes shorter than 6 characters."
+  ]
+ },
+ {
   "build": 2290,
   "date": "2026-12-07",
   "changes": [

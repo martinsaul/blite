@@ -21,10 +21,13 @@ import (
 	"time"
 
 	"blite/internal/app"
+	"blite/internal/i18n"
 	"blite/internal/metrics"
 	"blite/internal/proto"
 	"blite/internal/redact"
 	"blite/internal/session"
+
+	molt "moltclient"
 )
 
 func TestCrashedLogs(t *testing.T) {
@@ -1123,5 +1126,92 @@ func TestFeedbackNameHonorsAnonymize(t *testing.T) {
 		if received[i].Name != want {
 			t.Errorf("report[%d].Name = %q, want %q", i, received[i].Name, want)
 		}
+	}
+}
+
+// TestLogInfoLocalized: the page shows the log box's lines in the app's
+// language.
+func TestLogInfoLocalized(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AppData", t.TempDir())
+	if err := i18n.SetPreference("de"); err != nil {
+		t.Fatal(err)
+	}
+	defer i18n.SetPreference("")
+	l := logInfo{Dir: "/tmp/logs", Guard: "running", Report: "sent 15:04"}
+	got := l.Localized().(logInfo)
+	if got.Dir != l.Dir || got.Guard != i18n.L("running") || got.Report != i18n.L("sent {{.Time}}", i18n.D{"Time": "15:04"}) || got.Report == l.Report {
+		t.Errorf("Localized() = %+v", got)
+	}
+}
+
+// TestUpdateFailureReportFollowsSetting: a failed update's report goes
+// through the crash-report setting like a crash log: asked about (with the
+// update-only question when there is no crash), sent on "always", dropped on
+// "never", and filtered before it leaves.
+func TestUpdateFailureReportFollowsSetting(t *testing.T) {
+	cfgDir := t.TempDir()
+	t.Setenv("HOME", cfgDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	t.Setenv("AppData", cfgDir)
+	prevLogs := logState()
+	setLogs(func(l *logInfo) { *l = logInfo{Dir: t.TempDir()} })
+	defer setLogs(func(l *logInfo) { *l = prevLogs })
+
+	var sent []molt.Report
+	mkRep := func(offer, offerUpdate func(func(context.Context, bool) error)) *reporter {
+		return &reporter{
+			log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+			name:        func() string { return "alice#7F2A" },
+			offer:       offer,
+			offerUpdate: offerUpdate,
+			names:       func() []string { return []string{"alice"} },
+			update: func() *molt.Report {
+				return &molt.Report{Source: "molt-swap", Outcome: "rolled-back", ToBuild: 2300,
+					Reason: "alice's build did not start", Log: "relaunch failed for alice room=K7PQ-2M4X, link blite://j/X#hunter22\n"}
+			},
+			sendUpdate: func(_ context.Context, r molt.Report) error { sent = append(sent, r); return nil },
+		}
+	}
+	never := func(func(context.Context, bool) error) {
+		t.Fatal("asked with the crash question; want the update question")
+	}
+
+	// Ask (default): the update question, nothing sent before the answer.
+	var answer func(context.Context, bool) error
+	mkRep(never, func(fn func(context.Context, bool) error) { answer = fn }).previous()
+	if answer == nil || len(sent) != 0 {
+		t.Fatalf("ask: offered=%v sent=%d", answer != nil, len(sent))
+	}
+	if err := answer(context.Background(), false); err != nil || len(sent) != 0 {
+		t.Fatalf("Don't send sent %d (err %v)", len(sent), err)
+	}
+	answer = nil
+	mkRep(never, func(fn func(context.Context, bool) error) { answer = fn }).previous()
+	if err := answer(context.Background(), true); err != nil || len(sent) != 1 {
+		t.Fatalf("Send: sent %d (err %v)", len(sent), err)
+	}
+	for _, leak := range []string{"alice", "hunter22", "K7PQ-2M4X"} {
+		if strings.Contains(sent[0].Log+sent[0].Reason, leak) {
+			t.Fatalf("update report leaked %q: %+v", leak, sent[0])
+		}
+	}
+
+	// Never: neither asked nor sent.
+	if err := app.SaveCrashReports(app.CrashReportsNever); err != nil {
+		t.Fatal(err)
+	}
+	mkRep(never, never).previous()
+	if len(sent) != 1 {
+		t.Fatalf("never: sent %d", len(sent))
+	}
+
+	// Always: sent without asking.
+	if err := app.SaveCrashReports(app.CrashReportsAlways); err != nil {
+		t.Fatal(err)
+	}
+	mkRep(never, never).previous()
+	if len(sent) != 2 || sent[1].Outcome != "rolled-back" {
+		t.Fatalf("always: sent %+v", sent)
 	}
 }

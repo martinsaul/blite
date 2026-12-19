@@ -95,7 +95,7 @@ func main() {
 		link      = flag.String("link", "", "share link (https://HOST/j/CODE#password or bshare://join/CODE?server=HOST#password); joins on the link's server")
 		password  = flag.String("password", "", "room password (create: generated if empty)")
 		name      = flag.String("name", "", "display name (default: the one chosen in the app, else two random words)")
-		source    = flag.String("source", "", "video source: screen | test | none | a monitor:/window: source from -sources (default: screen with -headless; none in the app, where the user starts sharing)")
+		source    = flag.String("source", "", "video source: screen | test | none | a monitor:/window: source from -sources | camera:<id> from -cameras (default: screen with -headless; none in the app, where the user starts sharing)")
 		sources   = flag.Bool("sources", false, "list shareable monitors and windows and exit")
 		cameras   = flag.Bool("cameras", false, "list cameras, their modes and the mode each quality would use, and exit")
 		showVer   = flag.Bool("version", false, "print the version and exit")
@@ -445,9 +445,12 @@ func runTray(cfg session.Config, log *slog.Logger, link string, src media.Source
 	a.Show = nui.Show
 	a.ConfirmServer = nui.ConfirmServer
 	rep := &reporter{server: cfg.Server, log: log, name: a.DisplayName,
-		offer: a.OfferCrashReport,
-		base:  proto.Report{Platform: runtime.GOOS, Version: cfg.Client.Label(), Build: cfg.Client.Build, OSVersion: cfg.Client.OSVersion}}
+		offer: a.OfferCrashReport, offerUpdate: a.OfferUpdateReport,
+		base: proto.Report{Platform: runtime.GOOS, Version: cfg.Client.Label(), Build: cfg.Client.Build, OSVersion: cfg.Client.OSVersion}}
 	rep.system = func(anon bool) string { return systemText(a, anon) }
+	if a.Updates != nil {
+		rep.update, rep.sendUpdate = a.Updates.TakeFailureReport, a.Updates.SendReport
+	}
 	rep.names = a.KnownNames
 	a.Logs = func() any { return logState() }
 	a.SendLogs = rep.send
@@ -473,6 +476,9 @@ func runTray(cfg session.Config, log *slog.Logger, link string, src media.Source
 		go a.RunDiscord(context.Background())
 	}
 	if !handOff {
+		if rep.update != nil {
+			rep.update() // now: Started's LastResult clears the outcome
+		}
 		go rep.previous()
 	}
 	go logSystem(log)

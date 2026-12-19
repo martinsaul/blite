@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"blite/internal/audio"
+	"blite/internal/camera"
 	"blite/internal/media"
 )
 
@@ -101,9 +102,12 @@ func (a *App) changePresets(change func([]QualityPreset) ([]QualityPreset, error
 
 func isWindowSource(src string) bool { return strings.HasPrefix(src, "window:") }
 
+func isCameraSource(src string) bool { return strings.HasPrefix(src, camera.SourcePrefix) }
+
 // audioForSource is the audio to share after picking src: a window shares
-// its app's audio (the session finds the process); anything else goes
-// without sound unless the user turned sound on for it.
+// its app's audio (the session finds the process); anything else, a camera
+// too, goes without sound unless the user turned sound on for it (a
+// webcam's microphone would double the voice the call already has).
 func audioForSource(src string, cur audio.Selection) audio.Selection {
 	if isWindowSource(src) {
 		return audio.Selection{Mode: "window"}

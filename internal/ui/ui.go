@@ -26,6 +26,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"strconv"
@@ -164,13 +165,13 @@ func Start(be Backend, port int, log *slog.Logger) (*Server, error) {
 	mux.Handle("POST /api/leave", s.authed(s.post(s.leave)))
 	mux.Handle("POST /api/source", s.authed(s.post(s.source)))
 	mux.Handle("GET /api/sources", s.authed(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, s.be.Sources())
+		writeJSON(w, http.StatusOK, localized(s.be.Sources()))
 	})))
 	mux.Handle("GET /api/diagnostics", s.authed(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"text": s.be.Diagnostics()})
 	})))
 	mux.Handle("GET /api/audio", s.authed(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, s.be.AudioOptions())
+		writeJSON(w, http.StatusOK, localized(s.be.AudioOptions()))
 	})))
 	mux.Handle("POST /api/audio", s.authed(s.post(s.audio)))
 	mux.Handle("POST /api/output", s.authed(s.post(s.output)))
@@ -435,7 +436,7 @@ func (s *Server) authed(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		http.Error(w, "open Bellion Share from its tray icon", http.StatusUnauthorized)
+		http.Error(w, i18n.L("open Bellion Share from its tray icon"), http.StatusUnauthorized)
 	})
 }
 
@@ -443,7 +444,7 @@ func (s *Server) index(files http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if t := r.URL.Query().Get("t"); t != "" {
 			if !s.tokenOK(t) {
-				http.Error(w, "stale link: open Bellion Share from its tray icon", http.StatusUnauthorized)
+				http.Error(w, i18n.L("stale link: open Bellion Share from its tray icon"), http.StatusUnauthorized)
 				return
 			}
 			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: s.Token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
@@ -479,7 +480,7 @@ func (s *Server) post(f func(r *http.Request) error) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": i18n.Msg(err.Error())})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": s.be.State()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": localized(s.be.State())})
 	})
 }
 
@@ -499,7 +500,30 @@ func decode(r *http.Request, v any) error {
 func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 	// The page reloads its strings when the app's language changes.
 	w.Header().Set("Content-Language", i18n.Current())
-	writeJSON(w, http.StatusOK, s.be.State())
+	writeJSON(w, http.StatusOK, localized(s.be.State()))
+}
+
+// Localizer is a state with text for people that the backend makes in
+// English (notes, notices, errors): Localized is a copy in the app's
+// language, which the page shows as is.
+type Localizer interface {
+	Localized() any
+}
+
+// localized is v for the page: a Localizer's Localized, or a list's
+// "error" translated (i18n.Msg).
+func localized(v any) any {
+	switch v := v.(type) {
+	case Localizer:
+		return v.Localized()
+	case map[string]any:
+		if e, ok := v["error"].(string); ok {
+			v = maps.Clone(v)
+			v["error"] = i18n.Msg(e)
+			return v
+		}
+	}
+	return v
 }
 
 // messages is the page's strings: the app's language and its catalog.

@@ -27,9 +27,16 @@ type fake struct {
 	encrypts   int
 	encryptErr error
 	done       []string // DiscordDone calls: state=code
+	state      any      // what State returns, if set
+	sources    any      // what Sources returns
 }
 
-func (f *fake) State() any                                 { return map[string]int{"created": f.created} }
+func (f *fake) State() any {
+	if f.state != nil {
+		return f.state
+	}
+	return map[string]int{"created": f.created}
+}
 func (f *fake) Create(context.Context, string, bool) error { f.created++; return nil }
 func (f *fake) JoinLink(context.Context, string) error     { return nil }
 func (f *fake) ShowUI()                                    {}
@@ -129,7 +136,7 @@ func (f *fake) CheckUpdate(context.Context) error                   { return nil
 func (f *fake) InstallUpdate(context.Context) error                 { return nil }
 func (f *fake) DismissUpdateResult()                                {}
 func (f *fake) SetAutostart(bool) error                             { return nil }
-func (f *fake) Sources() any                                        { return nil }
+func (f *fake) Sources() any                                        { return f.sources }
 func (f *fake) SetPeer(_ string, q string, _ float64, _ bool) error { f.peerQual = q; return nil }
 func (f *fake) Volunteer(bool) error                                { return nil }
 func (f *fake) Transfer(string) error                               { return nil }

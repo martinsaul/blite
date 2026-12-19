@@ -20,9 +20,12 @@ import (
 
 	"blite/internal/app"
 	"blite/internal/diag"
+	"blite/internal/i18n"
 	"blite/internal/metrics"
 	"blite/internal/proto"
 	"blite/internal/redact"
+
+	molt "moltclient"
 )
 
 // logInfo is what the UI shows about our logs, so a user can tell where they
@@ -34,6 +37,13 @@ type logInfo struct {
 	// Guard (Windows): "running", or why blite-guard isn't.
 	Guard  string `json:"guard,omitempty"`
 	Report string `json:"report,omitempty"` // the last upload's outcome
+}
+
+// Localized implements ui.Localizer: the page shows l in the app's
+// language.
+func (l logInfo) Localized() any {
+	l.Error, l.Guard, l.Report = i18n.Msg(l.Error), i18n.Msg(l.Guard), i18n.Msg(l.Report)
+	return l
 }
 
 var logs struct {
@@ -210,8 +220,14 @@ type reporter struct {
 	name     func() string
 	log      *slog.Logger
 	headless bool
-	// offer registers a pending crash report with the UI for "ask" mode.
-	offer func(func(ctx context.Context, send bool) error)
+	// offer registers a pending crash report with the UI for "ask" mode;
+	// offerUpdate one that is only about a failed update.
+	offer, offerUpdate func(func(ctx context.Context, send bool) error)
+	// update returns the last update's failure report (taken once; nil =
+	// none) and sendUpdate uploads it to the update server. Both follow the
+	// crash-report setting like crash logs; nil = no updater.
+	update     func() *molt.Report
+	sendUpdate func(context.Context, molt.Report) error
 	// system is a plain-text summary of this computer and our state for
 	// the zip (system.txt), short and without names when anon; nil = none.
 	system func(anon bool) string
@@ -325,39 +341,72 @@ func (r *reporter) sendCrash(ctx context.Context, l logInfo, name string) bool {
 	return true
 }
 
-// previous handles earlier runs' crashes according to the crash-report setting.
-func (r *reporter) previous() {
-	l := logState()
-	if l.Dir == "" {
+// sendUpdateReport uploads the failed update's report, filtered like a
+// crash log.
+func (r *reporter) sendUpdateReport(ctx context.Context, rep *molt.Report) {
+	scrub := r.scrub(app.AnonymizeLogs())
+	rep.Reason, rep.Log = scrub(rep.Reason), scrub(rep.Log)
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
+	if err := r.sendUpdate(sctx, *rep); err != nil {
+		r.log.Warn("update failure report", "err", err) // queued for a later check
 		return
 	}
-	names := crashedLogs(l.Dir, l.File, time.Now())
+	r.log.Info("update failure report sent", "outcome", rep.Outcome, "to", rep.ToBuild)
+}
+
+// previous handles earlier runs' crashes and a failed last update according
+// to the crash-report setting.
+func (r *reporter) previous() {
+	var upd *molt.Report
+	if r.update != nil && r.sendUpdate != nil {
+		upd = r.update() // taken once: whatever the answer, it isn't offered again
+	}
+	l := logState()
+	var names []string
+	if l.Dir != "" {
+		names = crashedLogs(l.Dir, l.File, time.Now())
+	}
 	setting := app.CrashReports()
-	switch decideCrashReport(setting, len(names) > 0, r.headless) {
+	switch decideCrashReport(setting, len(names) > 0 || upd != nil, r.headless) {
 	case crashSkip:
 		if len(names) > 0 && r.headless && setting == app.CrashReportsAsk {
 			r.log.Info("crash report waiting; skipping in headless mode", "file", names[len(names)-1])
 		}
 	case crashSend:
+		if upd != nil {
+			r.sendUpdateReport(context.Background(), upd)
+		}
 		for _, name := range names {
 			if !r.sendCrash(context.Background(), l, name) {
 				return
 			}
 		}
 	case crashAsk:
-		newest := names[len(names)-1]
-		if r.offer == nil {
-			r.log.Info("crash report waiting; skipping without UI", "file", newest)
+		offer := r.offer
+		if len(names) == 0 {
+			offer = r.offerUpdate
+		}
+		if offer == nil {
+			r.log.Info("crash report waiting; skipping without UI", "crashes", len(names), "update", upd != nil)
 			return
 		}
-		r.offer(func(ctx context.Context, send bool) error {
+		offer(func(ctx context.Context, send bool) error {
 			if !send {
-				markSent(l.Dir, names...)
-				r.log.Info("crash report not sent", "file", newest)
+				if len(names) > 0 {
+					markSent(l.Dir, names...)
+				}
+				r.log.Info("crash report not sent", "crashes", len(names), "update", upd != nil)
 				return nil
 			}
-			if r.sendCrash(ctx, l, newest) && len(names) > 1 {
-				markSent(l.Dir, names[:len(names)-1]...)
+			if upd != nil {
+				r.sendUpdateReport(ctx, upd)
+			}
+			if len(names) > 0 {
+				newest := names[len(names)-1]
+				if r.sendCrash(ctx, l, newest) && len(names) > 1 {
+					markSent(l.Dir, names[:len(names)-1]...)
+				}
 			}
 			return nil
 		})

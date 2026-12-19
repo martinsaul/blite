@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"blite/internal/audio"
+	"blite/internal/camera"
 	"blite/internal/capture"
 	"blite/internal/feeds"
+	"blite/internal/gst"
 	"blite/internal/i18n"
 	"blite/internal/identity"
 	"blite/internal/load"
@@ -287,8 +289,23 @@ func (o ShareOptions) EffectiveSlowViewer() string {
 	return SlowFPS
 }
 
-func modeForOptions(o ShareOptions) media.ContentMode {
-	if o.EffectiveSlowViewer() == SlowResolution {
+// EffectiveSlowViewerFor is EffectiveSlowViewer for sharing kind: with
+// SlowAuto a camera keeps its frame rate and lowers the resolution, like
+// game mode (faces at 15 fps look worse than faces at 540p).
+func (o ShareOptions) EffectiveSlowViewerFor(kind media.SourceKind) string {
+	if o.SlowViewer == SlowAuto && isCamera(kind) {
+		return SlowResolution
+	}
+	return o.EffectiveSlowViewer()
+}
+
+// isCamera reports whether kind is a "camera:<id>" source.
+func isCamera(kind media.SourceKind) bool {
+	return strings.HasPrefix(string(kind), camera.SourcePrefix)
+}
+
+func modeForOptions(o ShareOptions, kind media.SourceKind) media.ContentMode {
+	if o.EffectiveSlowViewerFor(kind) == SlowResolution {
 		return media.ModeGame
 	}
 	return media.ModeDesktop
@@ -368,6 +385,18 @@ type Session struct {
 	// headroom is canEncode's last software encoder answer, logged when
 	// it changes or headroomLogEvery passed.
 	headroom headroomLog
+	fitNote  string           // the source's own limit, as last put in resNote ("" = none)
+	srcRes   media.Resolution // what the running source shares at: res, or less for a camera ("" = not sharing)
+	srcFPS   int              // HIGH's frame rate the running source shares at: shareOpts.FPS, or less for a camera
+
+	// Tests: how often watchSource looks (0: 2 s), how long a camera may
+	// send nothing (0: cameraStall) or take for its first frame (0:
+	// cameraFirstFrame), and its frame counter (nil: the source's).
+	watchEvery, stallAfter, firstFrame time.Duration
+	offeredHook                        func(*media.VideoSource) int
+	noEncodeCheck                      bool // no checkEncodeRate: tests step down by hand
+	neverIdle                          bool // the capture never pauses for nobody watching (tests)
+
 	// srcMu serializes starting and stopping the capture. Two overlapping
 	// starts (a double-clicked source; a start takes ~8 s on Windows)
 	// each began a capture and the first was never stopped: two encoders
@@ -548,7 +577,7 @@ func newSession(cfg Config, pw string) *Session {
 	opts.UploadKbps = max(0, cfg.UploadKbps)
 	s := &Session{cfg: cfg, pw: pw, members: map[string]*Member{}, players: map[string]*media.Player{},
 		aplayers: map[string]*media.AudioPlayer{}, feeds: feeds.New(autoWatch),
-		shareOpts: opts, mode: modeForOptions(opts),
+		shareOpts: opts, mode: modeForOptions(opts, ""),
 		asel: audio.Selection{Mode: "none"}, stopped: map[string]stopInfo{},
 		done: make(chan struct{}), started: time.Now(), selfCh: media.NewPreviewChannel(),
 		selfTile: cfg.SelfView == SelfViewTile, selfView: cfg.SelfView}
@@ -2616,6 +2645,9 @@ func (s *Session) SetSource(kind media.SourceKind) error {
 		s.mu.Lock()
 		old := s.src
 		s.src, s.srcKind, s.encoder, s.rends = nil, "", "", nil
+		s.srcRes, s.srcFPS = "", 0
+		s.mode = modeForOptions(s.shareOpts, "")
+		s.clearFitNoteLocked()
 		s.srcGen++
 		gen := s.srcGen
 		s.previewOn = false
@@ -2737,9 +2769,9 @@ func (s *Session) syncMeshShareConfig() {
 	s.topMu.Lock()
 	defer s.topMu.Unlock()
 	s.mu.Lock()
-	res := orRes(s.res)
+	res, fps := s.effectiveLocked()
 	opts := NormalizeShareOptions(s.shareOpts)
-	sharing := s.src != nil
+	sharing, kind := s.src != nil, s.srcKind
 	s.mu.Unlock()
 
 	top, highKbps := 0, 0
@@ -2747,7 +2779,7 @@ func (s *Session) syncMeshShareConfig() {
 		sc := opts.SmallerCopy
 		layers := media.LayersForOpts(media.LayerOpts{
 			Resolution:  res,
-			FPS:         opts.FPS,
+			FPS:         fps,
 			MinHeight:   opts.MinHeight,
 			SmallerCopy: &sc,
 		})
@@ -2755,7 +2787,36 @@ func (s *Session) syncMeshShareConfig() {
 		highKbps = layers[media.High].BitrateKbs
 	}
 	s.mesh.SetUploadLimit(opts.UploadKbps)
-	s.mesh.SetShareConfig(top, opts.FPS, highKbps, opts.MinHeight, opts.SmallerCopy, opts.EffectiveSlowViewer() == SlowFPS)
+	s.mesh.SetShareConfig(top, fps, highKbps, opts.MinHeight, opts.SmallerCopy, opts.EffectiveSlowViewerFor(kind) == SlowFPS)
+}
+
+// effectiveLocked is the resolution and HIGH frame rate we share at: the
+// running source's (a camera may give less than asked), else what the
+// user chose (s.mu held).
+func (s *Session) effectiveLocked() (media.Resolution, int) {
+	if s.src != nil && s.srcRes != "" && s.srcFPS > 0 {
+		return s.srcRes, s.srcFPS
+	}
+	return orRes(s.res), NormalizeShareOptions(s.shareOpts).FPS
+}
+
+// sharingResLocked is the size the running source shares at, which a
+// camera may hold below the choice; the choice when that isn't known
+// (s.mu held).
+func (s *Session) sharingResLocked() media.Resolution {
+	if s.srcRes != "" {
+		return s.srcRes
+	}
+	return orRes(s.res)
+}
+
+// clearFitNoteLocked drops the last source's own limit from resNote: a
+// screen after a camera shares at the chosen size again (s.mu held).
+func (s *Session) clearFitNoteLocked() {
+	if s.fitNote != "" && s.resNote == s.fitNote {
+		s.resNote = ""
+	}
+	s.fitNote = ""
 }
 
 // SetWindowAudio sets whether sharing a window shares its app's audio (the
@@ -2818,6 +2879,7 @@ func (s *Session) startSource(kind media.SourceKind) (uint64, error) {
 		closed := s.closed
 		if stopped {
 			s.rends = nil
+			s.clearFitNoteLocked()
 			s.previewOn = false
 			s.feeds.Apply(feeds.Self, feeds.ShareStop)
 		}
@@ -2839,10 +2901,13 @@ func (s *Session) startSourceLocked(kind media.SourceKind) (uint64, error) {
 	s.mu.Lock()
 	old := s.src
 	s.src, s.srcKind, s.encoder = nil, "", ""
+	s.srcRes, s.srcFPS = "", 0
+	s.mode = modeForOptions(s.shareOpts, "") // set again for kind once it runs
 	s.srcGen++
 	gen := s.srcGen
 	res, opts, rends := s.res, NormalizeShareOptions(s.shareOpts), slices.Clone(s.rends)
 	trial := s.resTrial != nil
+	noEncodeCheck := s.noEncodeCheck
 	s.cpuFPS = 0 // a restart (new size or options) gets a fresh check
 	s.mu.Unlock()
 	if old != nil {
@@ -2850,13 +2915,16 @@ func (s *Session) startSourceLocked(kind media.SourceKind) (uint64, error) {
 	}
 	var highAUs, maxSend, maxSendSec atomic.Int64
 	sc := opts.SmallerCopy
-	src, enc, err := media.StartVideoSourceOpts(kind, media.LayerOpts{
-		Resolution:  res,
+	// What the source can give: a camera may share below the chosen size
+	// and rate; s.res stays the choice, for the next screen.
+	fit := media.FitSource(kind, media.LayerOpts{
+		Resolution:  orRes(res),
 		FPS:         opts.FPS,
 		MinHeight:   opts.MinHeight,
 		SmallerCopy: &sc,
 		Renditions:  rends,
-	}, s.cfg.Encoder, s.selfCh, func(layer int, au media.AccessUnit) {
+	})
+	src, enc, err := media.StartVideoSourceOpts(kind, fit.Opts, s.cfg.Encoder, s.selfCh, func(layer int, au media.AccessUnit) {
 		// The encoders wait for this (the appsinks don't drop), so the
 		// share stats keep the longest one.
 		start := time.Now()
@@ -2881,6 +2949,15 @@ func (s *Session) startSourceLocked(kind media.SourceKind) (uint64, error) {
 	s.src, s.srcKind, s.encoder = src, kind, enc
 	src.SetOnPrint(s.mesh.OwnPrint)
 	s.meter.Store(&shareMeter{src, &highAUs, &maxSendSec})
+	effRes, effFPS := orRes(fit.Opts.Resolution), fit.Opts.FPS
+	s.srcRes, s.srcFPS = effRes, effFPS
+	s.mode = modeForOptions(opts, kind)
+	// The source's own limit goes in resNote unless a note of ours (the
+	// encoder stepped down) is there; the last source's limit goes.
+	if s.resNote == "" || s.resNote == s.fitNote {
+		s.resNote = fit.Note
+	}
+	s.fitNote = fit.Note
 	s.srcGen++
 	gen = s.srcGen
 	preview := s.feeds.Watched(feeds.Self) && s.cfg.View != "none" && !s.cfg.NoPlayback
@@ -2895,7 +2972,11 @@ func (s *Session) startSourceLocked(kind media.SourceKind) (uint64, error) {
 	src.SetPreviewBig(big)
 	src.SetPreview(preview) // a restart (new resolution) keeps the preview
 	s.updateCaptureIdle()
-	s.cfg.Log.Info("sharing", "source", kind, "resolution", orRes(res), "fps", opts.FPS, "encoder", enc)
+	if effRes != orRes(res) || effFPS != opts.FPS {
+		s.cfg.Log.Info("sharing", "source", kind, "resolution", effRes, "fps", effFPS, "chosen", fmt.Sprintf("%s at %d fps", orRes(res), opts.FPS), "note", fit.Note, "encoder", enc)
+	} else {
+		s.cfg.Log.Info("sharing", "source", kind, "resolution", effRes, "fps", effFPS, "encoder", enc)
+	}
 	src.SetBitrate(media.Low, s.mesh.LowKbps())
 	if opts.UploadKbps > 0 {
 		for layer := 0; layer < media.NumLayers; layer++ {
@@ -2905,10 +2986,10 @@ func (s *Session) startSourceLocked(kind media.SourceKind) (uint64, error) {
 		}
 	}
 	s.applyHighFPS()
-	if orRes(res) != media.Res720 || opts.FPS > 30 || trial {
-		go s.checkEncodeRate(src, kind, orRes(res), &highAUs)
+	if (effRes != media.Res720 || effFPS > 30 || trial) && !noEncodeCheck {
+		go s.checkEncodeRate(src, kind, effRes, &highAUs)
 	}
-	go s.watchSource(src, kind, orRes(res), enc, &highAUs, &maxSend)
+	go s.watchSource(src, kind, effRes, enc, &highAUs, &maxSend)
 	s.changed()
 	return gen, nil
 }
@@ -2920,21 +3001,41 @@ func (s *Session) startSourceLocked(kind media.SourceKind) (uint64, error) {
 const shareStatsEvery = 30 * time.Second
 
 func (s *Session) watchSource(src *media.VideoSource, kind media.SourceKind, res media.Resolution, enc string, encoded, maxSend *atomic.Int64) {
-	t := time.NewTicker(2 * time.Second)
+	s.mu.Lock()
+	every, stallAfter, firstFrame, offered := s.watchEvery, s.stallAfter, s.firstFrame, s.offeredHook
+	s.mu.Unlock()
+	if every <= 0 {
+		every = 2 * time.Second
+	}
+	if stallAfter <= 0 {
+		stallAfter = cameraStall
+	}
+	if firstFrame <= 0 {
+		firstFrame = cameraFirstFrame
+	}
+	if offered == nil { // the camera's own frames: the pacer's repeats would hide a stall
+		offered = (*media.VideoSource).CapturedFrames
+	}
+	t := time.NewTicker(every)
 	defer t.Stop()
 	idleT := time.NewTicker(idleCheckEvery)
 	defer idleT.Stop()
 	var note string
 	lastAt, lastOut, last := time.Now(), encoded.Load(), src.Counts()
 	maxSend.Store(0)
+	cam := isCamera(kind)
+	stall := newStallWatch(offered(src), time.Now(), every, firstFrame, stallAfter)
+	resumes := src.Resumes()
 	for note == "" {
 		select {
 		case err := <-src.Err:
 			if err == nil {
 				return
 			}
-			s.cfg.Log.Error("video source stopped", "err", err)
-			if windowClosed(kind) {
+			s.cfg.Log.Error("video source stopped", "source", kind, "err", err)
+			if cam {
+				note = cameraLostNote(kind, err)
+			} else if windowClosed(kind) {
 				note = "Sharing stopped: the window you shared was closed."
 			} else {
 				note = "Sharing stopped: Bellion Share lost what you were sharing. Pick it again, or something else. If it keeps happening, send your logs."
@@ -2951,6 +3052,20 @@ func (s *Session) watchSource(src *media.VideoSource, kind media.SourceKind, res
 			if capture.WindowGone(string(kind)) {
 				s.cfg.Log.Warn("shared window closed", "source", kind)
 				note = "Sharing stopped: the window you shared was closed."
+			}
+			// A camera always sends frames; one that stops (mfvideosrc may
+			// stall on unplug instead of failing) is lost.
+			// A resume since the last tick restarts the clock too, even if
+			// no tick saw the pause.
+			r := src.Resumes()
+			if n := offered(src); cam && n >= 0 && (src.Idle() || r != resumes) {
+				resumes = r
+				stall.paused(time.Now(), n)
+			} else if cam && n >= 0 {
+				if d, stalled := stall.tick(time.Now(), n); stalled {
+					s.cfg.Log.Warn("camera stalled", "source", kind, "noFramesFor", d.Round(100*time.Millisecond), "framesSoFar", n)
+					note = cameraLostNote(kind, nil)
+				}
 			}
 			if dt := time.Since(lastAt); dt >= shareStatsEvery {
 				out, c := encoded.Load(), src.Counts()
@@ -2981,6 +3096,7 @@ func (s *Session) watchSource(src *media.VideoSource, kind media.SourceKind, res
 	if !current {
 		return
 	}
+	s.cfg.Log.Warn("sharing stopped on its own", "source", kind, "note", note)
 	s.SetSource("none")
 	s.mu.Lock()
 	s.srcNote = note
@@ -3027,11 +3143,96 @@ func (s *Session) updateCaptureIdle() {
 	defer s.idleMu.Unlock()
 	s.mu.Lock()
 	src, preview, closed := s.src, s.previewOn, s.closed
+	never := s.neverIdle
 	s.mu.Unlock()
-	if src == nil || closed {
+	if src == nil || closed || never {
 		return
 	}
 	src.SetIdle(!preview && !s.mesh.WantsVideo())
+}
+
+// cameraStall is how long a camera that sent frames may send none before
+// watchSource counts it as lost; cameraFirstFrame is how long it may take
+// for its first (Media Foundation can take 3-5 s and more to start).
+const (
+	cameraStall      = 3 * time.Second
+	cameraFirstFrame = 10 * time.Second
+)
+
+// stallWatch is the camera stall watchdog's state: the frame count, when
+// it last grew, and when it was last looked at.
+type stallWatch struct {
+	n                 int
+	grewAt, lastTick  time.Time
+	every             time.Duration
+	first, stallAfter time.Duration
+	warming           bool // paused or just resumed: it has first again
+}
+
+func newStallWatch(n int, now time.Time, every, first, stallAfter time.Duration) *stallWatch {
+	return &stallWatch{n: n, grewAt: now, lastTick: now, every: every, first: first, stallAfter: stallAfter}
+}
+
+// tick takes the frame count n at now and reports whether the camera
+// stalled, and for how long. Before the first frame it has first to
+// start; after, stallAfter. A gap between ticks of several tick intervals
+// (the computer slept) restarts the clock instead.
+func (w *stallWatch) tick(now time.Time, n int) (time.Duration, bool) {
+	gap := now.Sub(w.lastTick)
+	w.lastTick = now
+	if n != w.n || gap > 3*w.every {
+		w.warming = w.warming && n == w.n
+		w.n, w.grewAt = n, now
+		return 0, false
+	}
+	limit := w.stallAfter
+	if n <= 0 || w.warming {
+		limit = w.first
+	}
+	d := now.Sub(w.grewAt)
+	return d, d >= limit
+}
+
+// paused restarts the clock: a capture paused while nobody watches sends
+// nothing, and a camera may take as long to resume as to start.
+func (w *stallWatch) paused(now time.Time, n int) {
+	w.n, w.grewAt, w.lastTick, w.warming = n, now, now, true
+}
+
+// Notes for a camera that stopped while shared.
+const (
+	noteCameraGone   = "Sharing stopped: your camera was disconnected."
+	noteCameraBusy   = "Sharing stopped: another app is using your camera."
+	noteCameraDenied = "Sharing stopped: access to your camera was blocked."
+	noteCameraOther  = "Sharing stopped: your camera stopped working. Pick it again, or something else."
+)
+
+// cameraLostNote says why camera source kind stopped: err (nil: it
+// stalled, like an unplugged camera) sorted by camera.Classify. Its stream
+// ending means it went away; an error we can't sort looks the camera up
+// again, once, in case it was unplugged.
+func cameraLostNote(kind media.SourceKind, err error) string {
+	r := camera.Gone
+	if err != nil && !errors.Is(err, gst.ErrEOS) {
+		r = camera.Classify(err)
+		if r == camera.Other {
+			camera.Invalidate()
+			if id, ok := camera.ParseSource(string(kind)); ok {
+				if _, lerr := camera.Lookup(id); errors.Is(lerr, camera.ErrNotFound) {
+					r = camera.Gone
+				}
+			}
+		}
+	}
+	switch r {
+	case camera.Gone:
+		return noteCameraGone
+	case camera.Busy:
+		return noteCameraBusy
+	case camera.Denied:
+		return noteCameraDenied
+	}
+	return noteCameraOther
 }
 
 // windowClosed reports whether kind is a window that no longer exists.
@@ -3243,7 +3444,11 @@ func (s *Session) highFPSLocked() int {
 	if fps <= 0 {
 		fps = media.HighFPS(s.mode)
 	}
-	for _, c := range []int{s.cpuFPS, s.bwFPS} {
+	src := 0 // a camera slower than the setting
+	if s.src != nil {
+		src = s.srcFPS
+	}
+	for _, c := range []int{src, s.cpuFPS, s.bwFPS} {
 		if c > 0 && c < fps {
 			fps = c
 		}
@@ -3293,7 +3498,7 @@ func (s *Session) checkEncodeRate(src *media.VideoSource, kind media.SourceKind,
 		time.Sleep(encodeWindow)
 		out, c := int(n.Load()-a), src.Counts()
 		s.mu.Lock()
-		current := s.src == src && orRes(s.res) == res
+		current := s.src == src && s.sharingResLocked() == res
 		s.mu.Unlock()
 		if !current {
 			return
@@ -3351,11 +3556,11 @@ func (s *Session) checkEncodeRate(src *media.VideoSource, kind media.SourceKind,
 // lower size to try ("": we keep res).
 func (s *Session) slowEncoder(src *media.VideoSource, res media.Resolution, slowFPS float64) media.Resolution {
 	s.mu.Lock()
-	current := s.src == src && orRes(s.res) == res
+	current := s.src == src && s.sharingResLocked() == res
 	lower := media.LowerResolution(res)
 	opts := NormalizeShareOptions(s.shareOpts)
-	targetFPS := opts.FPS
-	if current && lower == "" && opts.EffectiveSlowViewer() == SlowResolution && s.cpuFPS == 0 && targetFPS > 30 {
+	_, targetFPS := s.effectiveLocked()
+	if current && lower == "" && opts.EffectiveSlowViewerFor(s.srcKind) == SlowResolution && s.cpuFPS == 0 && targetFPS > 30 {
 		s.cpuFPS = 30 // 720p60 is too much: 720p30
 		s.resNote = fpsDropNote(res, targetFPS, slowFPS, 30)
 		s.mu.Unlock()
@@ -3374,7 +3579,7 @@ func (s *Session) slowEncoder(src *media.VideoSource, res media.Resolution, slow
 		return ""
 	}
 	if s.resWant == "" {
-		s.resWant = res
+		s.resWant = orRes(s.res) // the choice; a camera may have shared below it
 	} else {
 		s.resRetries++ // the chosen size failed again
 	}
@@ -3459,11 +3664,12 @@ func (s *Session) endTrial(src *media.VideoSource, res media.Resolution, t *resT
 func (s *Session) cpuStep(res media.Resolution, src *media.VideoSource, fps float64) bool {
 	s.mu.Lock()
 	opts := NormalizeShareOptions(s.shareOpts)
-	if s.src != src || opts.EffectiveSlowViewer() == SlowResolution {
+	if s.src != src || opts.EffectiveSlowViewerFor(s.srcKind) == SlowResolution {
 		s.mu.Unlock()
 		return false
 	}
-	cur := opts.FPS
+	_, target := s.effectiveLocked()
+	cur := target
 	if s.cpuFPS > 0 && s.cpuFPS < cur {
 		cur = s.cpuFPS
 	}
@@ -3479,7 +3685,7 @@ func (s *Session) cpuStep(res media.Resolution, src *media.VideoSource, fps floa
 		return false
 	}
 	s.cpuFPS = next
-	s.resNote = fpsDropNote(res, opts.FPS, fps, next)
+	s.resNote = fpsDropNote(res, target, fps, next)
 	s.mu.Unlock()
 	s.cfg.Log.Warn("encoder too slow, lowering the frame rate", "res", res, "fps", fps, "to", next)
 	s.applyHighFPS()
@@ -3511,6 +3717,11 @@ func (s *Session) SetResolution(res media.Resolution) error {
 	s.res, s.resNote = res, ""
 	s.resWant, s.resRetries = "", 0
 	s.resetResTrials()
+	if !changed {
+		s.resNote = s.fitNote // a camera's own limit stays until it restarts
+	} else {
+		s.fitNote = ""
+	}
 	kind := s.srcKind
 	if changed {
 		s.rends = nil // the ladder below the new top differs
@@ -3542,9 +3753,9 @@ func (s *Session) SetShareOptions(o ShareOptions) error {
 	s.mu.Lock()
 	prev := NormalizeShareOptions(s.shareOpts)
 	s.shareOpts = o
-	s.mode = modeForOptions(o)
+	s.mode = modeForOptions(o, s.srcKind)
 	pipelineChanged := prev.FPS != o.FPS || prev.MinHeight != o.MinHeight || prev.SmallerCopy != o.SmallerCopy
-	slowChanged := prev.EffectiveSlowViewer() != o.EffectiveSlowViewer()
+	slowChanged := prev.EffectiveSlowViewerFor(s.srcKind) != o.EffectiveSlowViewerFor(s.srcKind)
 	uploadChanged := prev.UploadKbps != o.UploadKbps
 	floorChanged := prev.MinHeight != o.MinHeight || prev.SmallerCopy != o.SmallerCopy
 	keepChanged := prev.KeepQuality != o.KeepQuality
@@ -3554,7 +3765,7 @@ func (s *Session) SetShareOptions(o ShareOptions) error {
 		s.resWant, s.resRetries, s.resTrial = "", 0, nil
 	}
 	if pipelineChanged || slowChanged || keepBack {
-		s.resNote = ""
+		s.resNote, s.fitNote = "", ""
 	}
 	if floorChanged {
 		s.rends = nil
@@ -3849,7 +4060,7 @@ func (s *Session) State() State {
 		Resolution:        string(orRes(s.res)),
 		Mode:              string(orMode(s.mode)),
 		ShareOptions:      opts,
-		EffectiveSlow:     opts.EffectiveSlowViewer(),
+		EffectiveSlow:     opts.EffectiveSlowViewerFor(s.srcKind),
 		UploadLimitKbps:   upLimit,
 		AutoUploadKbps:    autoUp,
 		PeakUploadKbps:    peakUp,
@@ -4028,6 +4239,7 @@ type Rejoin struct {
 	Password     string            `json:"password"`
 	Encrypted    bool              `json:"encrypted,omitempty"`
 	Source       media.SourceKind  `json:"source,omitempty"`
+	SourceName   string            `json:"sourceName,omitempty"` // a camera's name, to find it again if its ID changed (the app fills it)
 	Resolution   media.Resolution  `json:"resolution,omitempty"`
 	Mode         media.ContentMode `json:"mode,omitempty"`
 	ShareOptions *ShareOptions     `json:"shareOptions,omitempty"`

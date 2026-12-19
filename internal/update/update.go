@@ -96,6 +96,34 @@ type Updater struct {
 	seed func() error
 
 	dl sync.Mutex // one download at a time: Stage and Install share the file
+
+	failOnce sync.Once
+	failure  *molt.Report
+}
+
+// TakeFailureReport returns the report for the last update if it rolled
+// back or failed and was never offered, else nil. Nothing is sent: the app
+// asks or sends per the crash-report setting (SendReport). It must run before
+// Started, whose LastResult clears the outcome; later calls return the same
+// report.
+func (u *Updater) TakeFailureReport() *molt.Report {
+	if u == nil {
+		return nil
+	}
+	u.failOnce.Do(func() {
+		r, err := u.c.TakeFailureReport(u.opts)
+		if err != nil {
+			u.log.Warn("update failure report", "err", err)
+		}
+		u.failure = r
+	})
+	return u.failure
+}
+
+// SendReport uploads r to the update server (queued and retried on a later
+// check if offline).
+func (u *Updater) SendReport(ctx context.Context, r molt.Report) error {
+	return u.c.Report(ctx, r)
 }
 
 // New returns an Updater for the running build, or nil when this build can't
@@ -201,6 +229,7 @@ func (u *Updater) Started() {
 		u.log.Warn("update health report", "err", err)
 	}
 	env := molt.UpdateResult()
+	u.TakeFailureReport() // before LastResult clears the outcome
 	r, err := u.c.LastResult(u.opts)
 	if err == nil && r == nil && env == "updated" {
 		// molt-swap records the outcome only once it has our health report:

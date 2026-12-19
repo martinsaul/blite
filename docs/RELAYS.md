@@ -174,6 +174,7 @@ out. On bellion.app, use a dedicated relay machine instead.
 1. Set up your server ([SELF_HOSTING.md](SELF_HOSTING.md)) with
    `BLITE_HOST_KEY` set to a long random secret.
 2. Write `rooms.json` (codes: 4 to 12 letters and digits, no U (O counts as 0, I and L as 1);
+   use at least 6, since shorter codes can be found by guessing;
    passwords: at least 4 characters; `owners`: identity keys from *Your identity
    key...* in the gear menu of the people who own the room while they're in it):
 

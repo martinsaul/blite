@@ -301,7 +301,8 @@ func (v *lobbyView) update(st app.UIState) {
 
 func (v *lobbyView) updateShareCard(st app.UIState) {
 	sh := normalizeShareState(st)
-	isWindowPick := strings.HasPrefix(sh.Source, "window:") || strings.HasPrefix(sh.Source, "monitor:")
+	// The picker behind the window tile has the cameras too.
+	isWindowPick := strings.HasPrefix(sh.Source, "window:") || strings.HasPrefix(sh.Source, "monitor:") || strings.HasPrefix(sh.Source, "camera:")
 	v.tileScreen.SetActive(sh.Source == "primary")
 	v.tileWindow.SetActive(isWindowPick)
 	if isWindowPick {

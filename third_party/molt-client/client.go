@@ -35,8 +35,19 @@ type Client struct {
 	Build    int64               // installed build number; the ordering key
 	Keys     []ed25519.PublicKey // trusted signing keys (baked into the binary)
 
-	HTTP *http.Client     // default: 30s timeout for manifests; downloads use ctx
-	Now  func() time.Time // default time.Now
+	HTTP *http.Client // default: 30s timeout for manifests; downloads use ctx
+	// StateDir holds install-id and per-package state (pending reports,
+	// and the default ApplyOptions.CacheDir). Default: os.UserCacheDir()/molt.
+	StateDir string
+	// AutoReports sends a report for a rolled-back or failed update without
+	// asking. Off by default: apps that need the user's consent use
+	// TakeFailureReport and send it with Report once the user agrees.
+	AutoReports bool
+	// SendInstallID adds this machine's random install id to reports, so
+	// repeats from one machine can be grouped. Off by default: it is a
+	// persistent identifier an app's privacy terms would have to disclose.
+	SendInstallID bool
+	Now           func() time.Time // default time.Now
 	// Progress, if set, hears how much of a Download is on disk (done of
 	// total bytes) as it grows. It runs on the downloading goroutine.
 	Progress func(done, total int64)
@@ -85,6 +96,17 @@ func (c *Client) Check(ctx context.Context) (*Update, error) {
 	if c.Package == "" || c.Channel == "" || len(c.Keys) == 0 {
 		return nil, errors.New("molt: Client needs Package, Channel and Keys")
 	}
+	// Report a failed last update (once) and send anything queued, in the
+	// background so Check stays fast; offline, it simply stays queued.
+	if c.AutoReports {
+		if cache, err := c.CacheDir(ApplyOptions{}); err == nil {
+			if r, err := readResult(filepath.Join(cache, "last-update.json")); err == nil {
+				c.reportSwapResult(cache, r)
+			}
+		}
+	}
+	// The queue only holds reports the app (or AutoReports) chose to send.
+	c.flushInBackground()
 	u := fmt.Sprintf("%s/v1/manifest/%s/%s/%s", c.base(),
 		url.PathEscape(c.Package), url.PathEscape(c.Channel), url.PathEscape(c.platform()))
 	p, err := c.fetch(ctx, u, c.Channel)

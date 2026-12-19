@@ -62,11 +62,11 @@ func (c *Client) CacheDir(opts ApplyOptions) (string, error) {
 	if opts.CacheDir != "" {
 		return opts.CacheDir, nil
 	}
-	d, err := os.UserCacheDir()
+	root, err := c.stateRoot()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(d, "molt", c.Package), nil
+	return filepath.Join(root, c.Package), nil
 }
 
 // Apply launches molt-swap to install the verified payload at payloadPath and
@@ -223,6 +223,19 @@ func (c *Client) LastResult(opts ApplyOptions) (*Result, error) {
 		return nil, err
 	}
 	path := filepath.Join(cache, "last-update.json")
+	r, err := readResult(path)
+	if r == nil || err != nil {
+		return r, err
+	}
+	if c.AutoReports {
+		c.reportSwapResult(cache, r) // queued once; sent by Check or FlushReports
+	}
+	_ = os.Remove(path)
+	return r, nil
+}
+
+// readResult reads a molt-swap status file; nil, nil if there is none.
+func readResult(path string) (*Result, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -230,7 +243,6 @@ func (c *Client) LastResult(opts ApplyOptions) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = os.Remove(path)
 	var r Result
 	if err := json.Unmarshal(b, &r); err != nil {
 		return nil, err

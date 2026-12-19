@@ -318,13 +318,14 @@ func (u *UI) safetyDialog() {
 // listTargets and targetIcons are what the source picker lists (blite-uidemo
 // and tests show made-up ones).
 var (
-	listTargets = capture.List
+	listTargets = app.ShareTargets
 	targetIcons = capture.Icons
 )
 
-// sourceDialog picks a monitor or window to share: the displays, then the
-// windows, under a header each. Windows show their app's icon (a generic one
-// when they have none), displays a monitor.
+// sourceDialog picks a monitor, window or camera to share: the displays,
+// the windows, then the cameras, under a header each. Windows show their
+// app's icon (a generic one when they have none), displays a monitor,
+// cameras a camera.
 func (u *UI) sourceDialog() {
 	var d dialog.Dialog
 	rows := map[string]*pickRow{} // by Source, for the icons
@@ -343,6 +344,7 @@ func (u *UI) sourceDialog() {
 		}{
 			{"monitor", i18n.L("Displays"), screenWhiteRes},
 			{"window", i18n.L("Windows"), windowWhiteRes},
+			{"camera", i18n.L("Cameras"), cameraWhiteRes},
 		} {
 			first := true
 			for _, t := range ts {
@@ -369,7 +371,7 @@ func (u *UI) sourceDialog() {
 				if err != nil {
 					status.SetText(i18n.Msg(err.Error()))
 				} else if len(ts) == 0 {
-					status.SetText(i18n.L("No monitors or windows found."))
+					status.SetText(i18n.L("No monitors, windows or cameras found."))
 				}
 			})
 			// The icons after the list: a slow app doesn't hold it up.
@@ -384,7 +386,7 @@ func (u *UI) sourceDialog() {
 		}()
 	}
 	body := container.NewBorder(nil, container.NewHBox(widget.NewButton(i18n.L("Refresh"), load), status), nil, nil, container.NewVScroll(box))
-	d = dialog.NewCustom(i18n.L("Share a monitor or window"), i18n.L("Cancel"), body, u.win)
+	d = dialog.NewCustom(i18n.L("Share a monitor, window or camera"), i18n.L("Cancel"), body, u.win)
 	d.Resize(fyne.NewSize(620, 460))
 	load()
 	d.Show()
@@ -581,8 +583,12 @@ func (u *UI) crashAskDialog() {
 	}
 	text := label(msg)
 	auto := widget.NewCheck(i18n.L("Send automatically next time"), nil)
+	title := i18n.L("Bellion Share closed unexpectedly")
+	if u.st.CrashReportUpdate {
+		title = i18n.L("The last update didn't install")
+	}
 	d := dialog.NewCustomConfirm(
-		i18n.L("Bellion Share closed unexpectedly"),
+		title,
 		i18n.L("Send"),
 		i18n.L("Don't send"),
 		container.NewVBox(text, auto),
